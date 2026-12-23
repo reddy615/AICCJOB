@@ -1,0 +1,35 @@
+const express = require('express');
+const cors = require('cors');
+const helmet = require('helmet');
+const healthRoutes = require('./routes/healthRoutes');
+const authRoutes = require('./routes/authRoutes');
+const adminRoutes = require('./routes/adminRoutes');
+const matchRoutes = require('./routes/matchRoutes');
+const predictionRoutes = require('./routes/predictionRoutes');
+const chatRoutes = require('./routes/chatRoutes');
+const notFound = require('./middleware/notFound');
+const errorHandler = require('./middleware/errorHandler');
+const getAllowedOrigins = require('./config/allowedOrigins');
+
+const app = express();
+const allowedOrigins = getAllowedOrigins();
+
+app.disable('x-powered-by');
+app.use(helmet());
+app.use(cors({
+  origin(origin, callback) {
+    if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
+    return callback(new Error('Origin is not allowed by CORS'));
+  }
+}));
+app.use(express.json({ limit: '10kb' }));
+app.use('/api', healthRoutes);
+app.use('/api/auth', authRoutes);
+app.use('/api/admin', adminRoutes);
+app.use('/api/matches/:id/chat', chatRoutes);
+app.use('/api/matches/:id', predictionRoutes);
+app.use('/api/matches', matchRoutes);
+app.use(notFound);
+app.use(errorHandler);
+
+module.exports = app;

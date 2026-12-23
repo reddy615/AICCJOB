@@ -1,0 +1,19 @@
+{
+  "name": "krikbuzz-live",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Krikbuzz Live Phase 1 - project setup and authentication",
+  "scripts": {
+    "dev": "concurrently -k -n server,client -c green,blue \"npm run server\" \"npm run client\"",
+    "client": "npm --prefix client run dev",
+    "server": "npm --prefix server run dev",
+    "test": "npm --prefix client test && npm --prefix server test",
+    "test:e2e": "playwright test",
+    "build": "npm --prefix client run build"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1",
+    "concurrently": "^9.1.2",
+    "mongodb-memory-server": "^12.1.0"
+  }
+}
