@@ -244,7 +244,7 @@ function registerSocket(socket) {
     });
 }
 
-function initializeSocketServer(httpServer, initialMatch) {
+function initializeSocketServer(httpServer, initialMatch, redisAdapter) {
   if (io) throw new Error('Socket.IO server is already initialized');
   if (initialMatch) setSequenceBaseline(initialMatch.matchId, initialMatch.lastSeq);
 
@@ -277,6 +277,10 @@ function initializeSocketServer(httpServer, initialMatch) {
     },
     maxHttpBufferSize: 1024
   });
+  if (redisAdapter) {
+    io.adapter(redisAdapter);
+    console.info(JSON.stringify({ event: 'socket_redis_adapter_enabled' }));
+  }
   io.engine.on('connection', (engineSocket) => {
     const address = getRequestAddress(engineSocket.request);
     const addressConnections = connectionsByIp.get(address) || 0;

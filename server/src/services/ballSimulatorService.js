@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { randomUUID } = require('crypto');
 const Match = require('../models/Match');
 const Ball = require('../models/Ball');
 const { lockOverPredictions, scoreCompletedOver } = require('./predictionScoringService');
@@ -9,6 +10,10 @@ const { scoreDelivery } = require('./scoringService');
 const { formatOvers, getExtraBreakdown } = require('../utils/cricketScoring');
 const { publishCommittedBall, publishMatchEvent } = require('./socketService');
 const { scheduleCommentary } = require('./commentaryService');
+const {
+  acquireSimulationLock,
+  releaseSimulationLock
+} = require('../config/redis');
 
 const activeLocks = new Map();
 const runningLoops = new Map();
@@ -179,8 +184,24 @@ async function persistDelivery(matchId) {
   return committedBall;
 }
 
-function simulateOneDelivery(matchId) {
-  return withMatchLock(matchId, () => persistDelivery(matchId));
+async function simulateOneDelivery(matchId) {
+  const ownership = await acquireSimulationLock(matchId, randomUUID(), 30000);
+  if (!ownership.acquired) {
+    throw new AppError('Another application instance owns this match simulation', 409);
+  }
+  try {
+    return await withMatchLock(matchId, () => persistDelivery(matchId));
+  } finally {
+    if (ownership.redis) {
+      await releaseSimulationLock(matchId, ownership.token).catch((error) => {
+        console.warn(JSON.stringify({
+          event: 'simulation_lock_release_failed',
+          matchId,
+          errorName: error?.name || 'Error'
+        }));
+      });
+    }
+  }
 }
 
 function getSimulationInterval() {

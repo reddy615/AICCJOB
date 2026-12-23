@@ -9,6 +9,7 @@
     "server": "npm --prefix server run dev",
     "test": "npm --prefix client test && npm --prefix server test",
     "test:e2e": "playwright test",
+    "test:load": "node loadtest/loadtest.js",
     "build": "npm --prefix client run build"
   },
   "devDependencies": {

@@ -10,6 +10,7 @@
     "bootstrap-admin": "node src/scripts/bootstrapAdmin.js"
   },
   "dependencies": {
+    "@socket.io/redis-adapter": "^8.3.0",
     "bcrypt": "^6.0.0",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
@@ -17,10 +18,12 @@
     "helmet": "^8.0.0",
     "jsonwebtoken": "^9.0.2",
     "mongoose": "^9.13.6",
+    "redis": "^5.12.5",
     "socket.io": "^4.8.4"
   },
   "devDependencies": {
     "jest": "^29.7.0",
+    "mongodb-memory-server": "^12.1.0",
     "nodemon": "^3.1.14",
     "socket.io-client": "^4.8.4",
     "supertest": "^7.0.0"

@@ -10,6 +10,7 @@ const chatRoutes = require('./routes/chatRoutes');
 const notFound = require('./middleware/notFound');
 const errorHandler = require('./middleware/errorHandler');
 const getAllowedOrigins = require('./config/allowedOrigins');
+const AppError = require('./utils/AppError');
 
 const app = express();
 const allowedOrigins = getAllowedOrigins();
@@ -19,7 +20,7 @@ app.use(helmet());
 app.use(cors({
   origin(origin, callback) {
     if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
-    return callback(new Error('Origin is not allowed by CORS'));
+    return callback(new AppError('Origin is not allowed by CORS', 403));
   }
 }));
 app.use(express.json({ limit: '10kb' }));

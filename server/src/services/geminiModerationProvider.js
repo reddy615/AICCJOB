@@ -34,6 +34,7 @@ async function classifyMessage(text) {
   if (!apiKey || !model) throw new Error('Gemini moderation is not configured');
 
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  const timeoutMs = Number(process.env.GEMINI_TIMEOUT_MS) || 8000;
   const response = await fetch(endpoint, {
     method: 'POST',
     headers: {
@@ -49,7 +50,7 @@ async function classifyMessage(text) {
         responseSchema: RESPONSE_SCHEMA
       }
     }),
-    signal: AbortSignal.timeout(8000)
+    signal: AbortSignal.timeout(timeoutMs)
   });
 
   if (!response.ok) throw new Error('Gemini moderation returned an unsuccessful response');

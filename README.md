@@ -169,6 +169,69 @@ Run `npm --prefix server test -- tests/socket.test.js` to execute controlled Soc
 
 Signup accepts `{ "name": "Test User", "email": "test@example.com", "password": "Password123" }`. Login accepts `{ "email": "test@example.com", "password": "Password123" }`. Passwords must be at least 8 characters and no more than 72 UTF-8 bytes (bcrypt's input limit). Signup does not accept or honor a role field. Login failure does not disclose whether the email exists.
 
+## Phase 8 deployment readiness
+
+### Redis scaling
+
+Set `REDIS_URL` or `REDIS_HOST` to enable distributed Socket.IO fanout and shared Redis rate limiting. The server uses the official `@socket.io/redis-adapter` with separate publisher/subscriber clients. It preserves the `/ws` path and `match:<matchId>` room names.
+
+```dotenv
+REDIS_URL=redis://default:password@redis.example.com:6379
+REDIS_REQUIRED=true
+REDIS_FALLBACK_POLICY=fail_closed
+```
+
+`REDIS_REQUIRED=false` permits a single-instance deployment without Redis. `REDIS_REQUIRED=true` rejects startup if Redis cannot connect. `REDIS_FALLBACK_POLICY=fail_closed` makes chat and Ask the Match unavailable when Redis is configured but unavailable, preventing a distributed rate-limit bypass. `local` permits process-local fallback where Redis was intentionally absent or unavailable; it does not provide cross-instance limits.
+
+Redis-backed chat and Ask the Match limits use atomic sorted-set Lua operations and expire keys after the configured window. Chat remains five messages per rolling ten-second window. Simulator ownership uses a Redis `SET NX PX` lock; lock values are UUIDs and releases are owner-checked with Lua.
+
+Sticky sessions are recommended for Socket.IO only when using polling plus in-memory fallback or a transport without adapter support. With the Redis adapter and WebSocket/polling configured normally, a load balancer should enable session affinity only if its platform requires it for Engine.IO upgrades. Cross-instance replay always remains database-backed.
+
+### MongoDB readiness
+
+Use a transaction-capable MongoDB replica set. Configure timeout and pool settings without embedding credentials:
+
+```dotenv
+MONGO_SERVER_SELECTION_TIMEOUT_MS=10000
+MONGO_SOCKET_TIMEOUT_MS=45000
+MONGO_MAX_POOL_SIZE=20
+MONGO_MIN_POOL_SIZE=0
+```
+
+`GET /api/health` remains the basic `{ "status": "ok" }` liveness contract. `GET /api/ready` reports MongoDB and Redis dependency readiness and HTTP 503 until required dependencies are ready.
+
+### AI provider
+
+Set `GEMINI_API_KEY` and `GEMINI_MODEL` from the deployment secret manager. Set `GEMINI_TIMEOUT_MS` to an integer from 100 through 60000 milliseconds (default 8000). Mock Gemini tests run in the normal suite; live provider calls require configured credentials and are not claimed by the repository test suite.
+
+### Deployment
+
+`render.yaml` defines a Render-compatible Node API service with health checks and secret placeholders. The frontend can be deployed separately with `VITE_API_URL` and, when needed, `VITE_SOCKET_URL`. Front deploys must set production origins in `CLIENT_ORIGIN`; never put server secrets in `VITE_*` variables.
+
+Recommended topology:
+
+1. MongoDB Atlas or another managed replica set.
+2. Managed Redis with TLS, private networking where available, and separate publisher/subscriber support.
+3. Multiple API instances behind an HTTPS load balancer.
+4. Sticky sessions only as required by the provider.
+5. Static frontend on a CDN or approved frontend host.
+6. Redis and MongoDB monitoring, process metrics, log collection, and alerting.
+
+The repository does not include production credentials or run external deployment automatically.
+
+### Load testing
+
+Run the Node HTTP load probe against an isolated environment:
+
+```bash
+LOADTEST_BASE_URL=http://127.0.0.1:5000 \
+LOADTEST_CONCURRENT_USERS=10 \
+LOADTEST_ITERATIONS=100 \
+npm run test:load
+```
+
+A k6 scenario is available at `loadtest/k6-load.js` for staged 10, 50, and 100-user REST tests. k6 must be installed and the test must target an isolated deployment.
+
 Error responses use `{"error":{"message":"…"}}`. Invalid input is HTTP 400, invalid/missing authentication HTTP 401, insufficient permission HTTP 403, duplicate email HTTP 409, and unexpected errors HTTP 500.
 
 ## Match engine (Phase 2)

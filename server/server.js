@@ -10,10 +10,18 @@ const ChatMessage = require('./src/models/ChatMessage');
 const Commentary = require('./src/models/Commentary');
 const { startSimulation, stopSimulation } = require('./src/services/ballSimulatorService');
 const { initializeSocketServer, closeSocketServer } = require('./src/services/socketService');
+const { connectRedis, closeRedis } = require('./src/config/redis');
 
 async function startServer() {
   validateEnvironment();
   await connectDatabase();
+  let redisAdapter;
+  try {
+    redisAdapter = await connectRedis();
+  } catch (error) {
+    await disconnectDatabase();
+    throw error;
+  }
   let demoMatch;
   try {
     demoMatch = await initializeDemoMatch();
@@ -26,7 +34,7 @@ async function startServer() {
   const port = Number(process.env.PORT) || 5000;
   const server = http.createServer(app);
   try {
-    initializeSocketServer(server, demoMatch);
+    initializeSocketServer(server, demoMatch, redisAdapter);
     await new Promise((resolve, reject) => {
       server.once('error', reject);
       server.listen(port, () => {
@@ -67,6 +75,21 @@ async function startServer() {
       console.error('Failed to close Socket.IO and HTTP server:', error);
       process.exitCode = 1;
       server.close();
+    }
+    try {
+      await new Promise((resolve) => {
+        if (!server.listening) return resolve();
+        server.close(resolve);
+      });
+    } catch (error) {
+      console.error('Failed to close HTTP server:', error);
+      process.exitCode = 1;
+    }
+    try {
+      await closeRedis();
+    } catch (error) {
+      console.error('Failed to close Redis clients:', error);
+      process.exitCode = 1;
     }
     try {
       await disconnectDatabase();

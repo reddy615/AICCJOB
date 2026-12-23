@@ -29,6 +29,7 @@ async function generateStructuredText({ instruction, input, schema, field, maxLe
 
   const endpoint =
     `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  const timeoutMs = Number(process.env.GEMINI_TIMEOUT_MS) || 8000;
   const response = await fetch(endpoint, {
     method: 'POST',
     headers: {
@@ -44,7 +45,7 @@ async function generateStructuredText({ instruction, input, schema, field, maxLe
         responseSchema: schema
       }
     }),
-    signal: AbortSignal.timeout(8000)
+    signal: AbortSignal.timeout(timeoutMs)
   });
   if (!response.ok) throw new Error('Gemini returned an unsuccessful response');
 

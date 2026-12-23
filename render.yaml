@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: krikbuzz-live-api
+    runtime: node
+    buildCommand: npm install --omit=dev && npm --prefix server install --omit=dev
+    startCommand: node server/server.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: MONGO_URI
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JWT_EXPIRES_IN
+        value: 1d
+      - key: CLIENT_ORIGIN
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: REDIS_REQUIRED
+        value: true
+      - key: REDIS_FALLBACK_POLICY
+        value: fail_closed
+      - key: SIMULATION_ENABLED
+        value: true
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        sync: false

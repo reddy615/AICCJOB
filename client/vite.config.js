@@ -7,6 +7,9 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
     include: ['src/**/*.test.{js,jsx}'],
-    clearMocks: true
+    clearMocks: true,
+    pool: 'threads',
+    maxWorkers: 1,
+    minWorkers: 1
   }
 });
