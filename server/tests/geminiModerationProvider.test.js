@@ -72,7 +72,8 @@ describe('Gemini moderation provider', () => {
     const timeout = Object.assign(new Error('provider timeout'), { name: 'TimeoutError' });
     global.fetch = jest.fn()
       .mockRejectedValueOnce(timeout)
-      .mockResolvedValueOnce({ ok: false, status: 503 });
+      .mockResolvedValueOnce({ ok: false, status: 503 })
+      .mockResolvedValueOnce({ ok: false, status: 400 });
 
     await expect(classifyMessage('hello')).rejects.toMatchObject({ name: 'TimeoutError' });
     await expect(classifyMessage('hello')).rejects.toThrow(/unsuccessful response/i);

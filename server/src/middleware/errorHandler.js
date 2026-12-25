@@ -1,4 +1,6 @@
-module.exports = (error, _req, res, _next) => {
+const { safeErrorDiagnostics } = require('../utils/safeErrorDiagnostics');
+
+module.exports = (error, req, res, _next) => {
   let statusCode = error.statusCode || 500;
   let message = statusCode === 500 ? 'Internal server error' : error.message;
 
@@ -16,6 +18,13 @@ module.exports = (error, _req, res, _next) => {
     message = 'Request body contains invalid JSON';
   }
 
-  if (statusCode === 500) console.error(error);
+  if (statusCode === 500) {
+    console.error(JSON.stringify(safeErrorDiagnostics(error, {
+      event: 'http_unexpected_error',
+      requestId: req?.id,
+      route: req?.route?.path || req?.originalUrl?.split('?')[0],
+      method: req?.method
+    })));
+  }
   res.status(statusCode).json({ error: { message } });
 };

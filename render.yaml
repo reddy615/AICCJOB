@@ -28,3 +28,5 @@ services:
         sync: false
       - key: GEMINI_MODEL
         sync: false
+      - key: GEMINI_TIMEOUT_MS
+        value: 8000

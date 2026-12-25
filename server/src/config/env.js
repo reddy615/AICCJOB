@@ -1,3 +1,5 @@
+const jwt = require('jsonwebtoken');
+
 const REQUIRED_ENV = ['MONGO_URI', 'JWT_SECRET'];
 
 function validateEnvironment() {
@@ -7,6 +9,17 @@ function validateEnvironment() {
   }
   if (process.env.JWT_SECRET.length < 32) {
     throw new Error('JWT_SECRET must be at least 32 characters long');
+  }
+  if (process.env.JWT_EXPIRES_IN !== undefined) {
+    try {
+      jwt.sign(
+        { purpose: 'environment-validation' },
+        'environment-validation-secret-with-at-least-32-chars',
+        { expiresIn: process.env.JWT_EXPIRES_IN }
+      );
+    } catch (_error) {
+      throw new Error('JWT_EXPIRES_IN must be a valid jsonwebtoken duration');
+    }
   }
   if (process.env.PORT && (!Number.isInteger(Number(process.env.PORT)) || Number(process.env.PORT) < 1 || Number(process.env.PORT) > 65535)) {
     throw new Error('PORT must be a valid TCP port');

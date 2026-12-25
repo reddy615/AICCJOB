@@ -1,4 +1,5 @@
 const Ball = require('../models/Ball');
+const { randomUUID } = require('node:crypto');
 const Commentary = require('../models/Commentary');
 const Innings = require('../models/Innings');
 const Match = require('../models/Match');
@@ -9,15 +10,67 @@ const {
   publishCommentaryUpdate
 } = require('./socketService');
 const { generateCommentary } = require('./geminiMatchProvider');
+const {
+  acquireCommentaryLease,
+  releaseCommentaryLease,
+  setCommentaryLatest,
+  getCommentaryLatest,
+  getCommentaryControlState,
+  recordCommentaryFailure,
+  recordCommentarySuccess,
+  getCommentarySuccess
+} = require('../config/redis');
 
 const DEFAULT_PAGE_SIZE = 50;
 const MAX_PAGE_SIZE = 100;
 const MAX_COMMENTARY_CONCURRENCY = 2;
 const MAX_COMMENTARY_QUEUE = 64;
+const COMMENTARY_CIRCUIT_FAILURE_THRESHOLD = 3;
+const COMMENTARY_CIRCUIT_OPEN_MS = 30000;
+const COMMENTARY_LEASE_MS = 120000;
+const COMMENTARY_LEASE_RECHECK_MS = 30000;
 const commentaryQueue = [];
 const drainWaiters = [];
-const scheduledCommentary = new Set();
+const scheduledCommentary = new Map();
+const latestCommentaryByMatch = new Map();
+const activeCommentaryMatches = new Set();
+const recoveryTimers = new Map();
 let activeCommentaryCount = 0;
+
+function getCommentaryFailureType(error) {
+  const diagnostics = error?.geminiDiagnostics;
+  if (diagnostics?.httpStatusCode === 429) return '429';
+  if (diagnostics?.httpStatusCode === 503 ||
+      diagnostics?.googleApiErrorStatus === 'UNAVAILABLE') {
+    return '503';
+  }
+  if (error?.name === 'TimeoutError') return 'timeout';
+  return null;
+}
+
+function scheduleRecovery(matchId, ballId, seq, blockedUntil) {
+  if (!ballId) return;
+  const existing = recoveryTimers.get(matchId);
+  if (existing && existing.seq >= seq) return;
+  if (existing) clearTimeout(existing.timer);
+  const delayMs = Math.max(0, blockedUntil - Date.now());
+  const timer = setTimeout(async () => {
+    const current = recoveryTimers.get(matchId);
+    if (!current || current.timer !== timer) return;
+    recoveryTimers.delete(matchId);
+    try {
+      const localLatest = latestCommentaryByMatch.get(matchId);
+      if (localLatest && localLatest.seq > seq) return;
+      const distributedLatest = await getCommentaryLatest(matchId);
+      if (distributedLatest && distributedLatest.seq > seq) return;
+      scheduleCommentary({ _id: ballId, matchId, seq });
+    } catch (error) {
+      logGenerationFailure(error, 'recovery');
+    }
+  }, delayMs);
+  timer.unref();
+  recoveryTimers.set(matchId, { timer, seq, ballId });
+}
 
 function toMatchContext(match) {
   return {
@@ -117,7 +170,39 @@ async function generateCommentaryForBall(ballId) {
     .lean();
   if (!ball) return false;
 
+  await setCommentaryLatest(ball.matchId, ball.seq, String(ball._id));
+  const localLatest = latestCommentaryByMatch.get(ball.matchId);
+  if (localLatest && localLatest.seq > ball.seq) return false;
+
+  const controlState = await getCommentaryControlState(ball.matchId);
+  if (controlState?.blocked) {
+    scheduleRecovery(
+      ball.matchId,
+      String(ball._id),
+      ball.seq,
+      controlState.blockedUntil
+    );
+    return false;
+  }
+
+  const lease = await acquireCommentaryLease(
+    ball.matchId,
+    randomUUID(),
+    COMMENTARY_LEASE_MS
+  );
+  if (!lease.acquired) {
+    scheduleRecovery(
+      ball.matchId,
+      String(ball._id),
+      ball.seq,
+      Date.now() + COMMENTARY_LEASE_RECHECK_MS
+    );
+    return false;
+  }
+
   let record;
+  let completed = false;
+  let generatedText;
   try {
     stage = 'create_pending';
     record = await Commentary.create({
@@ -131,6 +216,7 @@ async function generateCommentaryForBall(ballId) {
     });
   } catch (error) {
     if (error.code !== 11000) throw error;
+    await releaseCommentaryLease(ball.matchId, lease.token);
     return false;
   }
 
@@ -147,75 +233,111 @@ async function generateCommentaryForBall(ballId) {
       throw new Error('Persisted commentary context is unavailable');
     }
     if (!ball.scorecard) throw new Error('Persisted delivery scorecard is unavailable');
+
+    const distributedLatest = await getCommentaryLatest(ball.matchId);
+    if (distributedLatest && distributedLatest.seq > ball.seq) {
+      return false;
+    }
+
     stage = 'generate';
-    const generated = await generateCommentary({
-      match: toMatchContext(match),
-      innings: toInningsContext(innings, ball),
-      ball: toBallContext(ball)
-    });
+    generatedText = await getCommentarySuccess(ball.matchId, ball.seq);
+    if (!generatedText) {
+      const generated = await generateCommentary({
+        match: toMatchContext(match),
+        innings: toInningsContext(innings, ball),
+        ball: toBallContext(ball)
+      });
+      if (!generated || typeof generated !== 'object' ||
+          Array.isArray(generated) || Object.keys(generated).length !== 1 ||
+          typeof generated.text !== 'string') {
+        throw new Error('Gemini returned invalid commentary');
+      }
+      generatedText = generated.text;
+    }
     stage = 'validate';
-    if (!generated || typeof generated !== 'object' ||
-        Array.isArray(generated) || Object.keys(generated).length !== 1 ||
-        typeof generated.text !== 'string' ||
-        !generated.text.trim() || generated.text.trim().length > 500 ||
-        !isGroundedText(generated.text, {
+    if (typeof generatedText !== 'string' ||
+        !generatedText.trim() || generatedText.trim().length > 500 ||
+        !isGroundedText(generatedText, {
           match: toMatchContext(match),
           innings: toInningsContext(innings, ball),
           ball: toBallContext(ball)
         }, 'commentary')) {
       throw new Error('Gemini returned invalid commentary');
     }
+    generatedText = generatedText.trim();
+    await recordCommentarySuccess(ball.matchId, ball.seq, generatedText);
 
     stage = 'persist';
-    const completed = await Commentary.findOneAndUpdate(
+    const persisted = await Commentary.findOneAndUpdate(
       { _id: record._id, status: 'pending' },
       {
         $set: {
           status: 'generated',
-          text: generated.text.trim(),
+          text: generatedText,
           publishedAt: new Date()
         }
       },
-      { new: true }
+      { returnDocument: 'after' }
     );
-    if (!completed) return false;
+    if (!persisted) return false;
 
     stage = 'broadcast';
     try {
       const published = publishCommentaryUpdate({
         type: 'commentary',
-        matchId: completed.matchId,
-        ballId: String(completed.ballId),
-        seq: completed.seq,
-        text: completed.text,
-        createdAt: new Date(completed.updatedAt || completed.createdAt).toISOString()
+        matchId: persisted.matchId,
+        ballId: String(persisted.ballId),
+        seq: persisted.seq,
+        text: persisted.text,
+        createdAt: new Date(persisted.updatedAt || persisted.createdAt).toISOString()
       });
       if (!published) {
         console.warn(JSON.stringify({
           event: 'commentary_update_not_broadcast',
-          matchId: completed.matchId,
-          ballId: String(completed.ballId)
+          matchId: persisted.matchId,
+          ballId: String(persisted.ballId)
         }));
       }
     } catch (error) {
       console.error(JSON.stringify({
         event: 'commentary_update_broadcast_failed',
-        matchId: completed.matchId,
-        ballId: String(completed.ballId),
+        matchId: persisted.matchId,
+        ballId: String(persisted.ballId),
         errorName: error?.name || 'Error'
       }));
     }
-    return true;
+    completed = true;
   } catch (error) {
     logGenerationFailure(error, stage);
+    const failureType = getCommentaryFailureType(error);
+    if (failureType) {
+      await recordCommentaryFailure(
+        ball.matchId,
+        failureType,
+        error?.geminiDiagnostics?.retryAfterMs,
+        COMMENTARY_CIRCUIT_FAILURE_THRESHOLD,
+        COMMENTARY_CIRCUIT_OPEN_MS
+      );
+    }
     const failed = await Commentary.findOneAndUpdate(
       { _id: record._id, status: 'pending' },
       { $set: { status: 'failed', text: null } },
-      { new: true }
+      { returnDocument: 'after' }
     );
     if (failed) publishStatus(failed, 'failed');
-    return false;
+  } finally {
+    await releaseCommentaryLease(ball.matchId, lease.token);
   }
+
+  if (completed) {
+    const latest = await getCommentaryLatest(ball.matchId);
+    if (latest && latest.seq > ball.seq &&
+        latest.ballId !== String(ball._id)) {
+      await generateCommentaryForBall(latest.ballId);
+    }
+    return true;
+  }
+  return false;
 }
 
 function notifyDrained() {
@@ -225,23 +347,34 @@ function notifyDrained() {
 
 function pumpCommentaryQueue() {
   while (activeCommentaryCount < MAX_COMMENTARY_CONCURRENCY && commentaryQueue.length) {
-    const job = commentaryQueue.shift();
+    const jobIndex = commentaryQueue.findIndex((job) =>
+      !activeCommentaryMatches.has(job.matchId)
+    );
+    if (jobIndex === -1) break;
+    const [job] = commentaryQueue.splice(jobIndex, 1);
     activeCommentaryCount += 1;
+    activeCommentaryMatches.add(job.matchId);
     const finish = () => {
       activeCommentaryCount -= 1;
-      scheduledCommentary.delete(job.ballId);
+      activeCommentaryMatches.delete(job.matchId);
+      const latest = scheduledCommentary.get(job.matchId);
+      if (latest && latest.ballId !== job.ballId) {
+        commentaryQueue.push(latest);
+      } else {
+        scheduledCommentary.delete(job.matchId);
+      }
       pumpCommentaryQueue();
       notifyDrained();
     };
     try {
       setImmediate(() => {
         generateCommentaryForBall(job.ballId)
-          .catch((error) => logGenerationFailure(job.matchId, job.ballId, error))
+          .catch((error) => logGenerationFailure(error, 'queue'))
           .finally(finish)
-          .catch((error) => logGenerationFailure(job.matchId, job.ballId, error));
+          .catch((error) => logGenerationFailure(error, 'queue'));
       });
     } catch (error) {
-      logGenerationFailure(job.matchId, job.ballId, error, 'schedule');
+      logGenerationFailure(error, 'schedule');
       finish();
     }
   }
@@ -251,7 +384,32 @@ function pumpCommentaryQueue() {
 function scheduleCommentary(ball) {
   if (!ball?._id) return false;
   const ballId = String(ball._id);
-  if (scheduledCommentary.has(ballId)) return false;
+  const seq = Number(ball.seq) || 0;
+  const existing = scheduledCommentary.get(ball.matchId);
+  if (existing?.ballId === ballId) return false;
+  if (existing && existing.seq > seq) return false;
+  const latest = latestCommentaryByMatch.get(ball.matchId);
+  if (latest && latest.seq > seq) return false;
+  if (!latest || seq > latest.seq) {
+    latestCommentaryByMatch.set(ball.matchId, { seq, ballId });
+  }
+  const job = { matchId: ball.matchId, ballId, seq };
+  scheduledCommentary.set(ball.matchId, job);
+  void setCommentaryLatest(ball.matchId, seq, ballId).catch((error) => {
+    console.error(JSON.stringify({
+      event: 'commentary_latest_scheduling_failed',
+      matchId: ball.matchId,
+      errorName: error?.name || 'Error'
+    }));
+  });
+  if (activeCommentaryMatches.has(ball.matchId)) return true;
+  const queuedIndex = commentaryQueue.findIndex((item) =>
+    item.matchId === ball.matchId
+  );
+  if (queuedIndex !== -1) {
+    commentaryQueue[queuedIndex] = job;
+    return true;
+  }
   if (commentaryQueue.length >= MAX_COMMENTARY_QUEUE) {
     console.warn(JSON.stringify({
       event: 'commentary_queue_full',
@@ -260,11 +418,7 @@ function scheduleCommentary(ball) {
     }));
     return false;
   }
-  commentaryQueue.push({
-    matchId: ball.matchId,
-    ballId
-  });
-  scheduledCommentary.add(ballId);
+  commentaryQueue.push(job);
   pumpCommentaryQueue();
   return true;
 }
@@ -321,6 +475,8 @@ module.exports = {
   MAX_PAGE_SIZE,
   MAX_COMMENTARY_CONCURRENCY,
   MAX_COMMENTARY_QUEUE,
+  COMMENTARY_CIRCUIT_FAILURE_THRESHOLD,
+  COMMENTARY_CIRCUIT_OPEN_MS,
   drainCommentaryQueue,
   getCommentaryQueueState: () => ({
     active: activeCommentaryCount,

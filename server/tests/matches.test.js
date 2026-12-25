@@ -1117,10 +1117,37 @@ describe('delivery persistence and simulation API', () => {
       const ball = await simulateOneDelivery('demo');
       expect(ball.seq).toBe(1);
       expect(mockBalls).toHaveLength(1);
-      expect(logError).toHaveBeenCalledWith(
-        'Committed ball broadcast failed for demo sequence 1:',
-        expect.any(Error)
+      expect(JSON.parse(logError.mock.calls[0][0])).toMatchObject({
+        event: 'committed_ball_broadcast_failed',
+        errorName: 'Error',
+        errorMessage: 'socket unavailable',
+        matchId: 'demo',
+        sequence: 1
+      });
+    } finally {
+      logError.mockRestore();
+    }
+  });
+
+  test('returns a committed ball if commentary scheduling fails', async () => {
+    const logError = jest.spyOn(console, 'error').mockImplementation(() => {});
+    mockScheduleCommentary.mockImplementationOnce(() => {
+      throw new Error('commentary provider unavailable');
+    });
+    try {
+      const ball = await simulateOneDelivery('demo');
+      expect(ball.seq).toBe(1);
+      expect(mockBalls).toHaveLength(1);
+      expect(mockPublishCommittedBall).toHaveBeenCalledWith(
+        expect.objectContaining({ seq: 1 })
       );
+      expect(JSON.parse(logError.mock.calls[0][0])).toMatchObject({
+        event: 'commentary_scheduling_failed',
+        errorName: 'Error',
+        errorMessage: 'commentary provider unavailable',
+        matchId: 'demo',
+        sequence: 1
+      });
     } finally {
       logError.mockRestore();
     }

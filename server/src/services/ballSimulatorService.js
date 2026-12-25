@@ -5,6 +5,7 @@ const Ball = require('../models/Ball');
 const SimulatorFence = require('../models/SimulatorFence');
 const { lockOverPredictions, scoreCompletedOver } = require('./predictionScoringService');
 const AppError = require('../utils/AppError');
+const { safeErrorDiagnostics } = require('../utils/safeErrorDiagnostics');
 const { findInnings, createNextInnings } = require('./inningsService');
 const { simulateDelivery } = require('../utils/cricketSimulator');
 const { scoreDelivery } = require('./scoringService');
@@ -267,27 +268,31 @@ async function persistDelivery(matchId, ownership, verifyOwnership = async () =>
   try {
     await publishCommittedBall(committedBall);
   } catch (error) {
-    console.error(
-      `Committed ball broadcast failed for ${matchId} sequence ${committedBall.seq}:`,
-      error
-    );
+    console.error(JSON.stringify(safeErrorDiagnostics(error, {
+      event: 'committed_ball_broadcast_failed',
+      matchId,
+      sequence: committedBall.seq
+    })));
   }
   try {
     scheduleCommentary(committedBall);
   } catch (error) {
-    console.error(
-      `Commentary scheduling failed for ${matchId} sequence ${committedBall.seq}:`,
-      error
-    );
+    console.error(JSON.stringify(safeErrorDiagnostics(error, {
+      event: 'commentary_scheduling_failed',
+      matchId,
+      sequence: committedBall.seq
+    })));
   }
   for (const event of committedEvents) {
     try {
       await publishMatchEvent(event.eventName, event.payload);
     } catch (error) {
-      console.error(
-        `Committed prediction event ${event.eventName} failed for ${matchId}:`,
-        error
-      );
+      console.error(JSON.stringify(safeErrorDiagnostics(error, {
+        event: 'committed_prediction_event_failed',
+        matchId,
+        sequence: committedBall.seq,
+        predictionEvent: event.eventName
+      })));
     }
   }
   return committedBall;
@@ -396,7 +401,10 @@ function startSimulation(matchId = 'demo', intervalMs = getSimulationInterval())
       } catch (error) {
         loop.failures += 1;
         nextDelay = Math.min(intervalMs * (2 ** Math.min(loop.failures, 4)), 30000);
-        console.error(`Demo simulation failed for ${matchId}:`, error);
+        console.error(JSON.stringify(safeErrorDiagnostics(error, {
+          event: 'demo_simulation_failed',
+          matchId
+        })));
       } finally {
         loop.inFlight = null;
         if (loop.active) {

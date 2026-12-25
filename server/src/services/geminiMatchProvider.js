@@ -2,9 +2,9 @@ const MAX_RESPONSE_LENGTH = 1000;
 const {
   API_VERSION,
   ENDPOINT_HOSTNAME,
-  attachGeminiDiagnostics,
-  createGeminiHttpError,
-  readGeminiJsonResponse
+  fetchGeminiWithRetry,
+  readGeminiJsonResponse,
+  DEFAULT_GEMINI_TIMEOUT_MS
 } = require('./geminiProviderDiagnostics');
 
 const COMMENTARY_SCHEMA = {
@@ -29,17 +29,25 @@ function validateStructuredText(value, field, maximumLength) {
   return value[field].trim();
 }
 
-async function generateStructuredText({ instruction, input, schema, field, maxLength }) {
+async function generateStructuredText({
+  instruction,
+  input,
+  schema,
+  field,
+  maxLength,
+  signal
+}) {
   const apiKey = process.env.GEMINI_API_KEY;
   const model = process.env.GEMINI_MODEL;
   if (!apiKey || !model) throw new Error('Gemini match assistance is not configured');
 
   const endpoint =
     `https://${ENDPOINT_HOSTNAME}/${API_VERSION}/models/${encodeURIComponent(model)}:generateContent`;
-  const timeoutMs = Number(process.env.GEMINI_TIMEOUT_MS) || 8000;
-  let response;
-  try {
-    response = await fetch(endpoint, {
+  const timeoutMs = Number(process.env.GEMINI_TIMEOUT_MS) ||
+    DEFAULT_GEMINI_TIMEOUT_MS;
+  const response = await fetchGeminiWithRetry({
+    endpoint,
+    options: {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -53,17 +61,12 @@ async function generateStructuredText({ instruction, input, schema, field, maxLe
           responseMimeType: 'application/json',
           responseSchema: schema
         }
-      }),
-      signal: AbortSignal.timeout(timeoutMs)
-    });
-  } catch (error) {
-    throw attachGeminiDiagnostics(error, {
-      model,
-      timeoutMs,
-      timeoutPhase: 'connection_or_response_headers'
-    });
-  }
-  if (!response.ok) throw await createGeminiHttpError(response, model, timeoutMs);
+      })
+    },
+    model,
+    timeoutMs,
+    signal
+  });
 
   const result = await readGeminiJsonResponse(response, model, timeoutMs);
   if (!Array.isArray(result?.candidates) || result.candidates.length !== 1) {
@@ -106,7 +109,7 @@ async function generateCommentary(context) {
   return { text };
 }
 
-async function answerQuestion({ question, context }) {
+async function answerQuestion({ question, context, signal }) {
   const instruction = [
     'Provide one qualitative interpretation only, based solely on the supplied selected-match context.',
     'Begin the answer exactly with "The available match context suggests".',
@@ -121,7 +124,8 @@ async function answerQuestion({ question, context }) {
     input: JSON.stringify({ question, matchContext: context }),
     schema: ANSWER_SCHEMA,
     field: 'answer',
-    maxLength: MAX_RESPONSE_LENGTH
+    maxLength: MAX_RESPONSE_LENGTH,
+    signal
   });
   return { answer };
 }

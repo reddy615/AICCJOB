@@ -369,7 +369,7 @@ async function getQuestionContext(match, innings) {
   };
 }
 
-async function askMatch({ matchId, question, match: knownMatch }) {
+async function askMatch({ matchId, question, match: knownMatch, signal }) {
   const cleanQuestion = normalizeQuestion(question);
   const match = knownMatch || await Match.findOne({ matchId }).lean();
   if (!match || match.matchId !== matchId) throw new AppError('Match not found', 404);
@@ -406,8 +406,9 @@ async function askMatch({ matchId, question, match: knownMatch }) {
 
   let result;
   try {
-    result = await answerQuestion({ question: cleanQuestion, context });
+    result = await answerQuestion({ question: cleanQuestion, context, signal });
   } catch (error) {
+    if (signal?.aborted) throw error;
     console.warn(JSON.stringify({
       event: 'ask_match_gemini_unavailable',
       geminiDiagnostics: error?.geminiDiagnostics

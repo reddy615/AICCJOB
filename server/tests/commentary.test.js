@@ -4,6 +4,14 @@ const mockMatches = new Map();
 const mockInnings = new Map();
 const mockUsers = new Map();
 const mockGenerateCommentary = jest.fn();
+const mockAcquireCommentaryLease = jest.fn();
+const mockReleaseCommentaryLease = jest.fn();
+const mockSetCommentaryLatest = jest.fn();
+const mockGetCommentaryLatest = jest.fn();
+const mockGetCommentaryControlState = jest.fn();
+const mockRecordCommentaryFailure = jest.fn();
+const mockRecordCommentarySuccess = jest.fn();
+const mockGetCommentarySuccess = jest.fn();
 const mockPublishCommentaryUpdate = jest.fn();
 const mockPublishCommentaryStatus = jest.fn();
 let mockId = 0;
@@ -99,6 +107,18 @@ jest.mock('../src/models/User', () => ({
 
 jest.mock('../src/services/geminiMatchProvider', () => ({
   generateCommentary: (...args) => mockGenerateCommentary(...args)
+}));
+
+jest.mock('../src/config/redis', () => ({
+  acquireCommentaryLease: (...args) => mockAcquireCommentaryLease(...args),
+  releaseCommentaryLease: (...args) => mockReleaseCommentaryLease(...args),
+  setCommentaryLatest: (...args) => mockSetCommentaryLatest(...args),
+  getCommentaryLatest: (...args) => mockGetCommentaryLatest(...args),
+  getCommentaryControlState: (...args) =>
+    mockGetCommentaryControlState(...args),
+  recordCommentaryFailure: (...args) => mockRecordCommentaryFailure(...args),
+  recordCommentarySuccess: (...args) => mockRecordCommentarySuccess(...args),
+  getCommentarySuccess: (...args) => mockGetCommentarySuccess(...args)
 }));
 
 jest.mock('../src/services/socketService', () => ({
@@ -202,6 +222,31 @@ beforeEach(() => {
   mockId = 0;
   mockGenerateCommentary.mockReset();
   mockGenerateCommentary.mockResolvedValue({ text: 'A clean strike finds the gap.' });
+  mockAcquireCommentaryLease.mockReset();
+  mockAcquireCommentaryLease.mockResolvedValue({
+    acquired: true,
+    token: 'lease-token'
+  });
+  mockReleaseCommentaryLease.mockReset();
+  mockReleaseCommentaryLease.mockResolvedValue(true);
+  mockSetCommentaryLatest.mockReset();
+  mockSetCommentaryLatest.mockResolvedValue(true);
+  mockGetCommentaryLatest.mockReset();
+  mockGetCommentaryLatest.mockResolvedValue(null);
+  mockGetCommentaryControlState.mockReset();
+  mockGetCommentaryControlState.mockResolvedValue({
+    blocked: false,
+    blockedUntil: 0
+  });
+  mockRecordCommentaryFailure.mockReset();
+  mockRecordCommentaryFailure.mockResolvedValue({
+    cooldownUntil: 0,
+    circuitOpenUntil: 0
+  });
+  mockRecordCommentarySuccess.mockReset();
+  mockRecordCommentarySuccess.mockResolvedValue(true);
+  mockGetCommentarySuccess.mockReset();
+  mockGetCommentarySuccess.mockResolvedValue(null);
   mockPublishCommentaryUpdate.mockReset();
   mockPublishCommentaryUpdate.mockReturnValue(true);
   mockPublishCommentaryStatus.mockReset();
@@ -235,6 +280,9 @@ describe('commentary generation and persistence', () => {
     }));
     expect(Commentary.findOneAndUpdate.mock.invocationCallOrder[0])
       .toBeLessThan(mockPublishCommentaryUpdate.mock.invocationCallOrder[0]);
+    expect(Commentary.findOneAndUpdate.mock.calls[0][2]).toEqual({
+      returnDocument: 'after'
+    });
     expect(mockPublishCommentaryUpdate).toHaveBeenCalledWith(expect.objectContaining({
       type: 'commentary',
       matchId: 'demo',
@@ -252,6 +300,77 @@ describe('commentary generation and persistence', () => {
     expect(Commentary.create).toHaveBeenCalledTimes(2);
     expect(mockGenerateCommentary).toHaveBeenCalledTimes(1);
     expect(mockPublishCommentaryUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  test('uses cached successful commentary for the same match sequence', async () => {
+    mockGetCommentarySuccess.mockResolvedValueOnce(
+      'A clean strike finds the gap.'
+    );
+
+    await expect(commentaryService.generateCommentaryForBall('ball-1'))
+      .resolves.toBe(true);
+
+    expect(mockGenerateCommentary).not.toHaveBeenCalled();
+    expect(mockRecordCommentarySuccess).toHaveBeenCalledWith(
+      'demo',
+      9,
+      'A clean strike finds the gap.'
+    );
+    expect(mockPublishCommentaryUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({ text: 'A clean strike finds the gap.' })
+    );
+  });
+
+  test('shared background commentary is unaffected by an unrelated aborted signal', async () => {
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(commentaryService.generateCommentaryForBall('ball-1'))
+      .resolves.toBe(true);
+
+    expect(mockGenerateCommentary).toHaveBeenCalledTimes(1);
+    expect(mockAcquireCommentaryLease).toHaveBeenCalledTimes(1);
+    expect(controller.signal.aborted).toBe(true);
+  });
+
+  test.each([
+    ['HTTP 429', Object.assign(new Error('quota'), {
+      geminiDiagnostics: {
+        httpStatusCode: 429,
+        retryAfterMs: 5000
+      }
+    }), '429'],
+    ['HTTP 503', Object.assign(new Error('unavailable'), {
+      geminiDiagnostics: {
+        httpStatusCode: 503,
+        googleApiErrorStatus: 'UNAVAILABLE'
+      }
+    }), '503'],
+    ['timeout', Object.assign(new Error('timeout'), {
+      name: 'TimeoutError'
+    }), 'timeout']
+  ])('records %s provider failure for shared cooldown or circuit state', async (
+    _label,
+    providerError,
+    failureType
+  ) => {
+    const logError = jest.spyOn(console, 'error').mockImplementation(() => {});
+    mockGenerateCommentary.mockRejectedValueOnce(providerError);
+    try {
+      await expect(commentaryService.generateCommentaryForBall('ball-1'))
+        .resolves.toBe(false);
+
+      expect(mockRecordCommentaryFailure).toHaveBeenCalledWith(
+        'demo',
+        failureType,
+        failureType === '429' ? 5000 : undefined,
+        commentaryService.COMMENTARY_CIRCUIT_FAILURE_THRESHOLD,
+        commentaryService.COMMENTARY_CIRCUIT_OPEN_MS
+      );
+      expect(mockRecords.get('ball-1')).toMatchObject({ status: 'failed' });
+    } finally {
+      logError.mockRestore();
+    }
   });
 
   test.each([
@@ -297,19 +416,110 @@ describe('commentary generation and persistence', () => {
     expect(mockGenerateCommentary).toHaveBeenCalledTimes(1);
   });
 
+  test('coalesces repeated balls for a match to one active generation', async () => {
+    expect(commentaryService.scheduleCommentary({
+      _id: 'ball-1', matchId: 'demo', seq: 1
+    })).toBe(true);
+    expect(commentaryService.scheduleCommentary({
+      _id: 'ball-2', matchId: 'demo', seq: 2
+    })).toBe(true);
+
+    expect(commentaryService.getCommentaryQueueState()).toEqual({
+      active: 1,
+      queued: 0
+    });
+    expect(mockSetCommentaryLatest).toHaveBeenCalledWith('demo', 2, 'ball-2');
+    await commentaryService.drainCommentaryQueue();
+  });
+
+  test('allows generation after a provider cooldown clears', async () => {
+    jest.useFakeTimers();
+    try {
+      mockGetCommentaryControlState
+        .mockResolvedValueOnce({
+          blocked: true,
+          blockedUntil: Date.now() + 1000
+        })
+        .mockResolvedValueOnce({
+          blocked: false,
+          blockedUntil: 0
+        });
+
+      await expect(commentaryService.generateCommentaryForBall('ball-1'))
+        .resolves.toBe(false);
+      await expect(commentaryService.generateCommentaryForBall('ball-1'))
+        .resolves.toBe(true);
+
+      expect(mockAcquireCommentaryLease).toHaveBeenCalledTimes(1);
+      expect(mockGenerateCommentary).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test('ignores a stale recovery timer after a newer sequence completes', async () => {
+    jest.useFakeTimers();
+    try {
+      mockGetCommentaryControlState.mockResolvedValue({
+        blocked: true,
+        blockedUntil: Date.now() + 1000
+      });
+      mockGetCommentaryLatest.mockResolvedValue({
+        seq: 10,
+        ballId: 'ball-10'
+      });
+      mockBalls.set('stale-ball', {
+        ...mockBalls.get('ball-1'),
+        _id: 'stale-ball',
+        matchId: 'stale-match',
+        seq: 9
+      });
+
+      await expect(commentaryService.generateCommentaryForBall('stale-ball'))
+        .resolves.toBe(false);
+      const setLatestCalls = mockSetCommentaryLatest.mock.calls.length;
+
+      await jest.advanceTimersByTimeAsync(1000);
+
+      expect(mockSetCommentaryLatest).toHaveBeenCalledTimes(setLatestCalls);
+      expect(mockGetCommentaryLatest).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test('rejects an older sequence after a newer sequence is scheduled', async () => {
+    const newer = commentaryService.scheduleCommentary({
+      _id: 'newer-ball',
+      matchId: 'ordering-match',
+      seq: 10
+    });
+    const older = commentaryService.scheduleCommentary({
+      _id: 'older-ball',
+      matchId: 'ordering-match',
+      seq: 9
+    });
+
+    expect(newer).toBe(true);
+    expect(older).toBe(false);
+    await commentaryService.drainCommentaryQueue();
+  });
+
   test('deduplicates scheduled work and caps concurrent and queued generation', async () => {
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
     try {
       for (let index = 0; index < 70; index += 1) {
         const scheduled = commentaryService.scheduleCommentary({
           _id: `unknown-ball-${index}`,
-          matchId: 'demo'
+          matchId: `match-${index}`
         });
         expect(scheduled).toBe(index < 66);
       }
       expect(commentaryService.scheduleCommentary({
         _id: 'unknown-ball-0',
-        matchId: 'demo'
+        matchId: 'match-0'
       })).toBe(false);
       expect(commentaryService.getCommentaryQueueState()).toEqual({
         active: commentaryService.MAX_COMMENTARY_CONCURRENCY,

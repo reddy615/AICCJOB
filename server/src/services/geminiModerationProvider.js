@@ -1,9 +1,9 @@
 const {
   API_VERSION,
   ENDPOINT_HOSTNAME,
-  attachGeminiDiagnostics,
-  createGeminiHttpError,
-  readGeminiJsonResponse
+  fetchGeminiWithRetry,
+  readGeminiJsonResponse,
+  DEFAULT_GEMINI_TIMEOUT_MS
 } = require('./geminiProviderDiagnostics');
 
 const MODERATION_INSTRUCTION = [
@@ -43,10 +43,11 @@ async function classifyMessage(text) {
 
   const endpoint =
     `https://${ENDPOINT_HOSTNAME}/${API_VERSION}/models/${encodeURIComponent(model)}:generateContent`;
-  const timeoutMs = Number(process.env.GEMINI_TIMEOUT_MS) || 8000;
-  let response;
-  try {
-    response = await fetch(endpoint, {
+  const timeoutMs = Number(process.env.GEMINI_TIMEOUT_MS) ||
+    DEFAULT_GEMINI_TIMEOUT_MS;
+  const response = await fetchGeminiWithRetry({
+    endpoint,
+    options: {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -60,18 +61,11 @@ async function classifyMessage(text) {
           responseMimeType: 'application/json',
           responseSchema: RESPONSE_SCHEMA
         }
-      }),
-      signal: AbortSignal.timeout(timeoutMs)
-    });
-  } catch (error) {
-    throw attachGeminiDiagnostics(error, {
-      model,
-      timeoutMs,
-      timeoutPhase: 'connection_or_response_headers'
-    });
-  }
-
-  if (!response.ok) throw await createGeminiHttpError(response, model, timeoutMs);
+      })
+    },
+    model,
+    timeoutMs
+  });
   const result = await readGeminiJsonResponse(response, model, timeoutMs);
   const candidate = result?.candidates?.[0];
   const responseText = candidate?.content?.parts?.[0]?.text;

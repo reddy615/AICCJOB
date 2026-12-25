@@ -3,6 +3,7 @@ const { validateEnvironment } = require('../src/config/env');
 const environmentKeys = [
   'MONGO_URI',
   'JWT_SECRET',
+  'JWT_EXPIRES_IN',
   'PORT',
   'SIMULATION_ENABLED',
   'SIMULATION_INTERVAL_MS',
@@ -44,6 +45,7 @@ describe('environment validation', () => {
     process.env.MONGO_SERVER_SELECTION_TIMEOUT_MS = '10000';
     process.env.MONGO_SOCKET_TIMEOUT_MS = '45000';
     process.env.GEMINI_TIMEOUT_MS = '8000';
+    process.env.JWT_EXPIRES_IN = '1d';
     expect(() => validateEnvironment()).not.toThrow();
   });
 
@@ -85,6 +87,7 @@ describe('environment validation', () => {
     ['Mongo socket timeout', 'MONGO_SOCKET_TIMEOUT_MS', '-1', /MONGO_SOCKET_TIMEOUT_MS/],
     ['Mongo pool size', 'MONGO_MAX_POOL_SIZE', '0', /MONGO_MAX_POOL_SIZE/],
     ['Gemini timeout', 'GEMINI_TIMEOUT_MS', '99', /GEMINI_TIMEOUT_MS/],
+    ['JWT expiry', 'JWT_EXPIRES_IN', 'not-a-duration', /JWT_EXPIRES_IN/],
     ['Simulator interval', 'SIMULATION_INTERVAL_MS', '3001', /SIMULATION_INTERVAL_MS/]
   ])('rejects an invalid %s even when simulation is disabled', (_label, name, value, message) => {
     process.env.SIMULATION_ENABLED = 'false';

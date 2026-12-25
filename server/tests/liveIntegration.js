@@ -9,14 +9,106 @@ const mongoose = require('mongoose');
 const jwt = require('jsonwebtoken');
 const { MongoMemoryReplSet } = require('mongodb-memory-server');
 const { io: createSocket } = require('socket.io-client');
+const { createClient } = require('redis');
 
 const JWT_SECRET = 'live-integration-secret-with-at-least-thirty-two-characters';
 let sockets = [];
 const CHILD_SCRIPT = `
-  const { startServer } = require('./server');
-  const { publishChatMessage } = require('./src/services/socketService');
-  process.on('message', (message) => {
+  const providerPath = require.resolve('./src/services/geminiMatchProvider');
+  const providerState = { mode: 'success', delayMs: 250 };
+  const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  require.cache[providerPath] = {
+    id: providerPath,
+    filename: providerPath,
+    loaded: true,
+    exports: {
+      answerQuestion: async () => ({
+        answer: 'The available match context suggests the recent play is composed.'
+      }),
+      generateCommentary: async (context) => {
+        const attempt = {
+          type: 'gemini_attempt_start',
+          server: process.env.SERVER_LABEL,
+          matchId: context.match.matchId,
+          seq: context.ball.seq,
+          mode: providerState.mode
+        };
+        process.send(attempt);
+        await delay(providerState.delayMs);
+        try {
+          if (providerState.mode === '429') {
+            const error = new Error('mock quota');
+            error.geminiDiagnostics = {
+              httpStatusCode: 429,
+              googleApiErrorStatus: 'RESOURCE_EXHAUSTED',
+              retryAfterMs: 1000
+            };
+            throw error;
+          }
+          if (providerState.mode === '503') {
+            const error = new Error('mock unavailable');
+            error.geminiDiagnostics = {
+              httpStatusCode: 503,
+              googleApiErrorStatus: 'UNAVAILABLE'
+            };
+            throw error;
+          }
+          if (providerState.mode === 'timeout') {
+            const error = new Error('mock timeout');
+            error.name = 'TimeoutError';
+            throw error;
+          }
+          if (context.ball.isWicket) return { text: 'A wicket falls.' };
+          if (context.ball.batsmanRuns === 6) {
+            return { text: 'A powerful strike clears the boundary.' };
+          }
+          if (context.ball.batsmanRuns === 4) {
+            return { text: 'A clean strike finds the gap.' };
+          }
+          if (context.ball.batsmanRuns === 0) {
+            return { text: 'A quiet delivery passes the batter.' };
+          }
+          return { text: 'A firm strike meets the ball.' };
+        } finally {
+          process.send({
+            type: 'gemini_attempt_end',
+            server: process.env.SERVER_LABEL,
+            matchId: context.match.matchId,
+            seq: context.ball.seq,
+            mode: providerState.mode
+          });
+        }
+      }
+    }
+  };
+  process.on('message', async (message) => {
+    if (message?.type === 'provider_control') {
+      providerState.mode = message.mode;
+      providerState.delayMs = message.delayMs ?? 250;
+      return;
+    }
+    if (message?.type === 'generate_commentary_for_ball') {
+      const commentaryService = require('./src/services/commentaryService');
+      try {
+        const success = await commentaryService.generateCommentaryForBall(
+          message.ballId
+        );
+        process.send({
+          type: 'commentary_generation_result',
+          id: message.id,
+          success
+        });
+      } catch (error) {
+        process.send({
+          type: 'commentary_generation_result',
+          id: message.id,
+          error: error?.message || 'Commentary generation failed'
+        });
+      }
+      return;
+    }
     if (message?.type === 'publish_chat') {
+      const { publishChatMessage } = require('./src/services/socketService');
       process.send({
         type: 'chat_published',
         id: message.id,
@@ -24,6 +116,7 @@ const CHILD_SCRIPT = `
       });
     }
   });
+  const { startServer } = require('./server');
   startServer().then(() => process.send({ type: 'server_ready' }))
     .catch((error) => {
       process.send({ type: 'server_error', message: error.message });
@@ -38,6 +131,8 @@ async function run() {
   let mongoDataPath;
   let children = [];
   let connected = false;
+  const geminiAttempts = [];
+  const mongooseWarnings = [];
   const temporaryMatchId = `live-fence-${randomUUID()}`;
   const recoveryMatchId = `live-recovery-${randomUUID()}`;
 
@@ -79,6 +174,7 @@ async function run() {
     const Innings = require('../src/models/Innings');
     const Ball = require('../src/models/Ball');
     const SimulatorFence = require('../src/models/SimulatorFence');
+    const Commentary = require('../src/models/Commentary');
     const { DEMO_MATCH } = require('../src/services/matchService');
     const { ensureActiveInnings } = require('../src/services/inningsService');
     require('../src/services/commentaryService').scheduleCommentary = () => {};
@@ -111,7 +207,7 @@ async function run() {
 
     const ports = await Promise.all([getAvailablePort(), getAvailablePort()]);
     const urls = ports.map((port) => `http://127.0.0.1:${port}`);
-    children = ports.map((port) => spawn(process.execPath, ['-e', CHILD_SCRIPT], {
+    children = ports.map((port, index) => spawn(process.execPath, ['-e', CHILD_SCRIPT], {
       cwd: path.resolve(__dirname, '..'),
       env: {
         ...process.env,
@@ -122,10 +218,22 @@ async function run() {
         REDIS_REQUIRED: 'true',
         REDIS_FALLBACK_POLICY: 'fail_closed',
         SIMULATION_ENABLED: 'false',
-        CLIENT_ORIGIN: ''
+        CLIENT_ORIGIN: '',
+        SERVER_LABEL: `server-${index + 1}`
       },
-      stdio: ['ignore', 'ignore', 'ignore', 'ipc']
+      stdio: ['ignore', 'ignore', 'pipe', 'ipc']
     }));
+    children.forEach((child) => {
+      child.on('message', (message) => {
+        if (message?.type === 'gemini_attempt_start' ||
+            message?.type === 'gemini_attempt_end') {
+          geminiAttempts.push(message);
+        }
+      });
+      child.stderr.on('data', (chunk) => {
+        mongooseWarnings.push(chunk.toString());
+      });
+    });
     await Promise.all(children.map(waitForApplication));
     const socketResults = await verifyApplicationSockets(
       urls, children, fanToken, adminToken, Ball
@@ -141,6 +249,21 @@ async function run() {
       redisConfig,
       matchId: temporaryMatchId,
       SimulatorFence
+    });
+    const commentaryResults = await verifyCommentaryCoordination({
+      Match,
+      Innings,
+      Ball,
+      Commentary,
+      DEMO_MATCH,
+      ensureActiveInnings,
+      redisConfig,
+      urls,
+      children,
+      adminToken,
+      geminiAttempts,
+      mongooseWarnings,
+      redisUrl: process.env.REDIS_URL
     });
     const recoveryResults = await verifyRedisGenerationRecovery({
       Match,
@@ -171,6 +294,10 @@ async function run() {
       applicationSocketServers: 2,
       socketResults,
       fencingResults,
+      commentaryResults,
+      mongooseWarnings: mongooseWarnings.some((line) =>
+        /Mongoose.*(?:new option|findOneAndUpdate|findOneAndReplace)/i.test(line)
+      ) ? 'warnings found' : 'none',
       recoveryResults
     }, null, 2));
   } finally {
@@ -203,6 +330,501 @@ async function run() {
     if (replicaSet) await replicaSet.stop();
     if (mongoDataPath) fs.rmSync(mongoDataPath, { recursive: true, force: true });
   }
+
+    async function verifyCommentaryCoordination({
+      Match,
+      Innings,
+      Ball,
+      Commentary,
+      DEMO_MATCH,
+      ensureActiveInnings,
+      redisConfig,
+      urls,
+      children,
+      adminToken,
+      geminiAttempts,
+      mongooseWarnings,
+      redisUrl
+    }) {
+      const createMatch = async (matchId) => {
+        const match = await Match.create({ ...DEMO_MATCH, matchId });
+        await ensureActiveInnings(match);
+        return match;
+      };
+      const simulate = async (url, matchId) => {
+        const response = await fetch(`${url}/api/matches/${matchId}/simulate`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${adminToken}` }
+        });
+        assert.equal(response.status, 201);
+        return (await response.json()).ball;
+      };
+      const setProvider = (child, mode, delayMs = 250) => {
+        child.send({ type: 'provider_control', mode, delayMs });
+      };
+      const attemptsFor = (matchId, seq) => geminiAttempts.filter((attempt) =>
+        attempt.type === 'gemini_attempt_start' &&
+        attempt.matchId === matchId &&
+        (seq === undefined || attempt.seq === seq)
+      );
+      const waitForAttemptCount = async (matchId, seq, count, timeoutMs = 10000) =>
+        waitForCondition(
+          () => attemptsFor(matchId, seq).length >= count,
+          timeoutMs
+        );
+  const waitForAttemptEnd = async (matchId, seq, timeoutMs = 10000) =>
+        waitForCondition(
+          () => geminiAttempts.some((attempt) =>
+            attempt.type === 'gemini_attempt_end' &&
+            attempt.matchId === matchId &&
+            attempt.seq === seq
+          ),
+          timeoutMs
+        );
+  const restartApplicationServer = async (index) => {
+        const port = Number(new URL(urls[index]).port);
+        const child = spawn(process.execPath, ['-e', CHILD_SCRIPT], {
+          cwd: path.resolve(__dirname, '..'),
+          env: {
+            ...process.env,
+            PORT: String(port),
+            MONGO_URI: process.env.MONGO_URI,
+            JWT_SECRET,
+            REDIS_URL: redisUrl,
+            REDIS_REQUIRED: 'true',
+            REDIS_FALLBACK_POLICY: 'fail_closed',
+            SIMULATION_ENABLED: 'false',
+            CLIENT_ORIGIN: '',
+            SERVER_LABEL: `server-${index + 1}`
+          },
+          stdio: ['ignore', 'ignore', 'pipe', 'ipc']
+        });
+        child.on('message', (message) => {
+          if (message?.type === 'gemini_attempt_start' ||
+              message?.type === 'gemini_attempt_end') {
+            geminiAttempts.push(message);
+          }
+        });
+        child.stderr.on('data', (chunk) => {
+          mongooseWarnings.push(chunk.toString());
+        });
+        children[index] = child;
+        await waitForApplication(child);
+  };
+  const waitForCommentaryStatus = async (
+        matchId,
+        seq,
+        status,
+        timeoutMs = 10000
+  ) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          const record = await Commentary.findOne({ matchId, seq })
+            .select('status')
+            .lean();
+          if (record?.status === status) return;
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        throw new Error(
+          `Timed out waiting for commentary ${status}: ${mongooseWarnings.join('')}`
+        );
+  };
+  const maxActiveFor = (matchId) => {
+        let active = 0;
+        let maximum = 0;
+        for (const attempt of geminiAttempts) {
+          if (attempt.matchId !== matchId) continue;
+          if (attempt.type === 'gemini_attempt_start') {
+            active += 1;
+            maximum = Math.max(maximum, active);
+          } else if (attempt.type === 'gemini_attempt_end') {
+            active = Math.max(0, active - 1);
+          }
+        }
+        return maximum;
+  };
+  const maxActiveOverall = () => {
+        let active = 0;
+        let maximum = 0;
+        for (const attempt of geminiAttempts) {
+          if (attempt.type === 'gemini_attempt_start') {
+            active += 1;
+            maximum = Math.max(maximum, active);
+          } else if (attempt.type === 'gemini_attempt_end') {
+            active = Math.max(0, active - 1);
+          }
+        }
+        return maximum;
+  };
+
+      const coalescingMatchId = `commentary-coalescing-${randomUUID()}`;
+      await createMatch(coalescingMatchId);
+      const coalescingSockets = [
+        connectSocket(urls[0], coalescingMatchId, adminToken),
+        connectSocket(urls[1], coalescingMatchId, adminToken)
+      ];
+      await Promise.all(coalescingSockets.map((socket) =>
+        waitForEvent(socket, 'connection_ready')
+      ));
+      const coalescingUpdates = [[], []];
+      coalescingSockets.forEach((socket, index) => {
+        socket.on('commentary_update', (payload) =>
+          coalescingUpdates[index].push(payload)
+        );
+      });
+      setProvider(children[0], 'success', 700);
+      setProvider(children[1], 'success', 700);
+      const coalescingBalls = [
+        await simulate(urls[0], coalescingMatchId),
+        await simulate(urls[1], coalescingMatchId),
+        await simulate(urls[0], coalescingMatchId)
+      ];
+      await waitForAttemptCount(coalescingMatchId, undefined, 2, 15000);
+      await waitForAttemptEnd(
+        coalescingMatchId,
+        coalescingBalls[2].seq,
+        15000
+      );
+      await waitForCommentaryStatus(
+        coalescingMatchId,
+        coalescingBalls[2].seq,
+        'generated',
+        15000
+      );
+      await waitForCondition(() =>
+        coalescingUpdates.every((updates) =>
+          [coalescingBalls[0].seq, coalescingBalls[2].seq].every((seq) =>
+            updates.filter((update) => update.seq === seq).length === 1
+          )
+        ),
+        15000
+      );
+      await waitForCommentaryStatus(
+        coalescingMatchId,
+        coalescingBalls[0].seq,
+        'generated',
+        15000
+      );
+      await waitForCondition(() =>
+        attemptsFor(coalescingMatchId, coalescingBalls[0].seq).length === 1 &&
+        attemptsFor(coalescingMatchId, coalescingBalls[2].seq).length === 1
+      );
+      assert.equal(attemptsFor(coalescingMatchId, coalescingBalls[1].seq).length, 0);
+      assert.equal(attemptsFor(coalescingMatchId).length, 2);
+      assert.equal(maxActiveFor(coalescingMatchId), 1);
+      const duplicateCommentaryPublished = coalescingUpdates.reduce(
+        (count, updates) => {
+          const seen = new Set();
+          for (const update of updates) {
+            if (seen.has(update.seq)) count += 1;
+            seen.add(update.seq);
+          }
+          return count;
+        },
+        0
+      );
+      assert.equal(duplicateCommentaryPublished, 0);
+      const coalescingCommentary = await Commentary.find({
+        matchId: coalescingMatchId,
+        status: 'generated'
+      }).select('seq').lean();
+      assert.deepEqual(
+        coalescingCommentary.map(({ seq }) => seq).sort(),
+        [coalescingBalls[0].seq, coalescingBalls[2].seq]
+      );
+
+      const cachedBall = coalescingBalls[2];
+      const cachedBallRecord = await Ball.findOne({
+        matchId: coalescingMatchId,
+        seq: cachedBall.seq
+      }).select('_id').lean();
+      await Commentary.deleteOne({
+        matchId: coalescingMatchId,
+        ballId: cachedBallRecord._id
+      });
+      const beforeCacheAttempts = attemptsFor(coalescingMatchId).length;
+      const cacheResult = await generateForBallInChild(
+        children[0],
+        cachedBallRecord._id
+      );
+      assert.equal(cacheResult, true);
+      assert.equal(attemptsFor(coalescingMatchId).length, beforeCacheAttempts);
+
+      const concurrentMatchA = `commentary-concurrent-a-${randomUUID()}`;
+      const concurrentMatchB = `commentary-concurrent-b-${randomUUID()}`;
+      await createMatch(concurrentMatchA);
+      await createMatch(concurrentMatchB);
+      const concurrentSockets = [
+        connectSocket(urls[0], concurrentMatchA, adminToken),
+        connectSocket(urls[1], concurrentMatchB, adminToken)
+      ];
+      await Promise.all(concurrentSockets.map((socket) =>
+        waitForEvent(socket, 'connection_ready')
+      ));
+      const concurrentDeliveries = [[], []];
+      concurrentSockets.forEach((socket, index) => {
+        socket.on('ball', (payload) =>
+          concurrentDeliveries[index].push(payload)
+        );
+      });
+      setProvider(children[0], 'success', 900);
+      setProvider(children[1], 'success', 900);
+      const concurrentABall1 = await simulate(urls[0], concurrentMatchA);
+      const concurrentABall2 = await simulate(urls[1], concurrentMatchA);
+      const concurrentBBall1 = await simulate(urls[1], concurrentMatchB);
+      await waitForAttemptCount(concurrentMatchA, concurrentABall1.seq, 1, 15000);
+      await waitForAttemptCount(concurrentMatchB, concurrentBBall1.seq, 1, 15000);
+      await waitForAttemptCount(concurrentMatchA, concurrentABall2.seq, 1, 15000);
+      const directRedis = createClient({ url: redisUrl });
+      directRedis.on('error', () => {});
+      await directRedis.connect();
+      const concurrentLeaseA = await directRedis.get(
+        `krikbuzz:commentary-owner:${concurrentMatchA}`
+      );
+      const concurrentLeaseB = await directRedis.get(
+        `krikbuzz:commentary-owner:${concurrentMatchB}`
+      );
+      await directRedis.quit();
+      assert(concurrentLeaseA);
+      assert(concurrentLeaseB);
+      assert.notEqual(concurrentLeaseA, concurrentLeaseB);
+      const leaseConflict = await redisConfig.acquireCommentaryLease(
+        concurrentMatchA,
+        'server-b',
+        5000
+      );
+      assert.equal(leaseConflict.acquired, false);
+      assert.equal(leaseConflict.reason, 'lease_held');
+      await waitForCondition(
+        () => concurrentDeliveries.every((deliveries) =>
+          deliveries.length >= 1
+        ),
+        15000
+      );
+      await waitForCommentaryStatus(
+        concurrentMatchA,
+        concurrentABall1.seq,
+        'generated',
+        15000
+      );
+      await waitForCommentaryStatus(
+        concurrentMatchB,
+        concurrentBBall1.seq,
+        'generated',
+        15000
+      );
+      await waitForCommentaryStatus(
+        concurrentMatchA,
+        concurrentABall2.seq,
+        'generated',
+        15000
+      );
+      assert.equal(attemptsFor(concurrentMatchA, concurrentABall2.seq).length, 1);
+      assert.equal(attemptsFor(concurrentMatchA).length, 2);
+      assert.equal(attemptsFor(concurrentMatchB).length, 1);
+      assert.equal(maxActiveFor(concurrentMatchA), 1);
+      assert.equal(maxActiveFor(concurrentMatchB), 1);
+      assert.equal(maxActiveOverall(), 2);
+
+      const concurrentARecord = await Ball.findOne({
+        matchId: concurrentMatchA,
+        seq: concurrentABall2.seq
+      }).select('_id').lean();
+      const concurrentBRecord = await Ball.findOne({
+        matchId: concurrentMatchB,
+        seq: concurrentBBall1.seq
+      }).select('_id').lean();
+      await Commentary.deleteMany({
+        matchId: { $in: [concurrentMatchA, concurrentMatchB] }
+      });
+      const beforeIndependentCacheAttempts = geminiAttempts.length;
+      assert.equal(
+        await generateForBallInChild(children[0], concurrentARecord._id),
+        true
+      );
+      assert.equal(
+        await generateForBallInChild(children[1], concurrentBRecord._id),
+        true
+      );
+      assert.equal(geminiAttempts.length, beforeIndependentCacheAttempts);
+
+      const cooldownMatchId = `commentary-cooldown-${randomUUID()}`;
+      await createMatch(cooldownMatchId);
+      setProvider(children[0], '429', 250);
+      setProvider(children[1], 'success', 250);
+      const cooldownFirst = await simulate(urls[0], cooldownMatchId);
+      await waitForAttemptCount(cooldownMatchId, cooldownFirst.seq, 1);
+      const cooldownSecond = await simulate(urls[1], cooldownMatchId);
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      assert.equal(attemptsFor(cooldownMatchId, cooldownSecond.seq).length, 0);
+      await waitForAttemptCount(cooldownMatchId, cooldownSecond.seq, 1, 35000);
+
+      const cooldownIndependentMatch = `cooldown-ind-${randomUUID()}`;
+      await createMatch(cooldownIndependentMatch);
+      const cooldownIndependentBall = await simulate(
+        urls[1],
+        cooldownIndependentMatch
+      );
+      await waitForAttemptCount(
+        cooldownIndependentMatch,
+        cooldownIndependentBall.seq,
+        1,
+        10000
+      );
+      await waitForCommentaryStatus(
+        cooldownIndependentMatch,
+        cooldownIndependentBall.seq,
+        'generated',
+        10000
+      );
+
+      const circuitMatchId = `commentary-circuit-${randomUUID()}`;
+      await createMatch(circuitMatchId);
+      const circuitSocket = connectSocket(urls[1], circuitMatchId, adminToken);
+      await waitForEvent(circuitSocket, 'connection_ready');
+      const circuitBallDeliveries = [];
+      circuitSocket.on('ball', (payload) =>
+        circuitBallDeliveries.push(payload)
+      );
+      setProvider(children[0], '503', 250);
+      setProvider(children[1], 'success', 250);
+      const circuitBalls = [];
+      for (let index = 0; index < 3; index += 1) {
+        const ball = await simulate(urls[0], circuitMatchId);
+        circuitBalls.push(ball);
+        await waitForAttemptCount(circuitMatchId, ball.seq, 1, 10000);
+      }
+      const circuitBlocked = await simulate(urls[1], circuitMatchId);
+      await waitForCondition(
+        () => circuitBallDeliveries.some(({ seq }) => seq === circuitBlocked.seq),
+        10000
+      );
+      assert.equal(
+        (await Ball.findOne({
+          matchId: circuitMatchId,
+          seq: circuitBlocked.seq
+        }).select('seq').lean())?.seq,
+        circuitBlocked.seq
+      );
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      assert.equal(attemptsFor(circuitMatchId, circuitBlocked.seq).length, 0);
+      await waitForAttemptCount(circuitMatchId, circuitBlocked.seq, 1, 35000);
+      const recovered = await simulate(urls[1], circuitMatchId);
+      await waitForAttemptCount(circuitMatchId, recovered.seq, 1, 10000);
+      await waitForCommentaryStatus(
+        circuitMatchId,
+        recovered.seq,
+        'generated',
+        10000
+      );
+      assert.equal(
+        (await redisConfig.getCommentaryControlState(circuitMatchId)).blocked,
+        false
+      );
+
+      const circuitIndependentMatch = `circuit-ind-${randomUUID()}`;
+      await createMatch(circuitIndependentMatch);
+      const circuitIndependentBall = await simulate(
+        urls[1],
+        circuitIndependentMatch
+      );
+      await waitForAttemptCount(
+        circuitIndependentMatch,
+        circuitIndependentBall.seq,
+        1,
+        10000
+      );
+      await waitForCommentaryStatus(
+        circuitIndependentMatch,
+        circuitIndependentBall.seq,
+        'generated',
+        10000
+      );
+
+      const crashMatchId = `commentary-crash-${randomUUID()}`;
+      await createMatch(crashMatchId);
+      setProvider(children[0], 'success', 10000);
+      setProvider(children[1], 'success', 250);
+      const crashBall = await simulate(urls[0], crashMatchId);
+      await waitForAttemptCount(crashMatchId, crashBall.seq, 1, 10000);
+      children[0].kill('SIGKILL');
+      await waitForChildExit(children[0]);
+      const recoveryBall = await simulate(urls[1], crashMatchId);
+      const crashRedis = createClient({ url: redisUrl });
+      crashRedis.on('error', () => {});
+      await crashRedis.connect();
+      const leaseKey = `krikbuzz:commentary-owner:${crashMatchId}`;
+      const staleToken = await crashRedis.get(leaseKey);
+      assert(staleToken);
+      await crashRedis.pExpire(leaseKey, 100);
+      await crashRedis.quit();
+      await waitForAttemptCount(crashMatchId, recoveryBall.seq, 1, 35000);
+      assert.equal(
+        await redisConfig.releaseCommentaryLease(crashMatchId, staleToken),
+        false
+      );
+      await restartApplicationServer(0);
+
+      const persisted = await Ball.find({
+        matchId: {
+          $in: [
+            coalescingMatchId,
+            concurrentMatchA,
+            concurrentMatchB,
+            cooldownMatchId,
+            cooldownIndependentMatch,
+            circuitMatchId,
+            circuitIndependentMatch,
+            crashMatchId
+          ]
+        }
+      }).select('matchId seq').lean();
+      assert(persisted.length >= 10);
+      const duplicateSequences = persisted.reduce((counts, ball) => {
+        const key = `${ball.matchId}:${ball.seq}`;
+        counts[key] = (counts[key] || 0) + 1;
+        return counts;
+      }, {});
+      assert(Object.values(duplicateSequences).every((count) => count === 1));
+
+      return {
+        coalescingAttempts: attemptsFor(coalescingMatchId).length,
+        maxActiveForCoalescingMatch: maxActiveFor(coalescingMatchId),
+        coalescingSequences: coalescingBalls.map(({ seq }) => seq),
+        concurrentMatchAAttempts: attemptsFor(concurrentMatchA).length,
+        concurrentMatchBAttempts: attemptsFor(concurrentMatchB).length,
+        maxActiveAcrossMatches: maxActiveOverall(),
+        concurrentMatchLeases: [concurrentLeaseA, concurrentLeaseB]
+          .every(Boolean),
+        independentCacheHits: true,
+        cachedSequenceRegenerated: false,
+        cooldownRespect: 'passed',
+        cooldownIsolation: 'passed',
+        circuitRespect: 'passed',
+        circuitIsolation: 'passed',
+        crashLeaseRecovery: 'passed',
+        staleLeaseRelease: 'rejected',
+        duplicateCommentaryPublished,
+        persistedBalls: persisted.length,
+        scoreboardIsolation: 'passed'
+      };
+    }
+
+    function generateForBallInChild(child, ballId) {
+      const id = `commentary-${randomUUID()}`;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Timed out generating commentary')), 10000);
+        function listener(message) {
+          if (message?.type !== 'commentary_generation_result' || message.id !== id) return;
+          clearTimeout(timer);
+          child.off('message', listener);
+          if (message.error) return reject(new Error(message.error));
+          resolve(message.success);
+        }
+        child.on('message', listener);
+        child.send({ type: 'generate_commentary_for_ball', id, ballId: String(ballId) });
+      });
+    }
 }
 
 async function verifyApplicationSockets(urls, children, fanToken, adminToken, Ball) {
@@ -498,7 +1120,7 @@ async function waitForCondition(condition, timeoutMs = 10000) {
   throw new Error('Timed out waiting for concurrent Socket.IO deliveries');
 }
 
-async function waitForApplicationReadiness(urls, timeoutMs = 15000) {
+async function waitForApplicationReadiness(urls, timeoutMs = 30000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const readiness = await Promise.all(urls.map(async (url) => {

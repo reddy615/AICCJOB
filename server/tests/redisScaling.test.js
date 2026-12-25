@@ -121,6 +121,62 @@ describe('Redis scaling infrastructure', () => {
       await expect(redis.consumeRollingLimit('chat', 'redis-user', 2, 10000))
         .resolves.toEqual(expect.objectContaining({ allowed: false }));
 
+      await redis.recordCommentaryFailure(
+        'circuit-match',
+        '503',
+        undefined,
+        3,
+        1000
+      );
+      await redis.recordCommentaryFailure(
+        'circuit-match',
+        '503',
+        undefined,
+        3,
+        1000
+      );
+      await expect(redis.getCommentaryControlState('circuit-match'))
+        .resolves.toMatchObject({ blocked: false });
+      await redis.recordCommentaryFailure(
+        'circuit-match',
+        'timeout',
+        undefined,
+        3,
+        1000
+      );
+      await expect(redis.getCommentaryControlState('circuit-match'))
+        .resolves.toMatchObject({ blocked: true });
+      await redis.recordCommentarySuccess(
+        'circuit-match',
+        7,
+        'A cached commentary.'
+      );
+      await expect(redis.getCommentaryControlState('circuit-match'))
+        .resolves.toMatchObject({ blocked: false });
+      await expect(redis.getCommentarySuccess('circuit-match', 7))
+        .resolves.toBe('A cached commentary.');
+
+      await redis.setCommentaryLatest('latest-match', 5, 'ball-5');
+      await redis.setCommentaryLatest('latest-match', 4, 'ball-4');
+      await expect(redis.getCommentaryLatest('latest-match'))
+        .resolves.toEqual({ seq: 5, ballId: 'ball-5' });
+
+      const commentaryLease = await redis.acquireCommentaryLease(
+        'lease-match',
+        'owner-a',
+        5000
+      );
+      expect(commentaryLease.acquired).toBe(true);
+      await expect(redis.acquireCommentaryLease(
+        'lease-match',
+        'owner-b',
+        5000
+      )).resolves.toMatchObject({
+        acquired: false,
+        reason: 'lease_held'
+      });
+      await redis.releaseCommentaryLease('lease-match', 'owner-a');
+
       const lock = await redis.acquireSimulationLock('demo', 'owner-a', 5000);
       expect(lock.acquired).toBe(true);
       const secondLock = await redis.acquireSimulationLock('demo', 'owner-b', 5000);
@@ -132,6 +188,134 @@ describe('Redis scaling infrastructure', () => {
       delete process.env.REDIS_REQUIRED;
       server.kill();
     }
+  }, 20000);
+
+  test('two independent processes coordinate commentary lease and 429 cooldown', async () => {
+    const executable = process.platform === 'win32'
+      ? 'redis-server.exe'
+      : 'redis-server';
+    const probe = spawnSync(executable, ['--version'], {
+      encoding: 'utf8',
+      timeout: 5000
+    });
+    if (probe.status !== 0) return;
+
+    const port = 6394;
+    const server = spawn(executable, [
+      '--port',
+      String(port),
+      '--save',
+      '',
+      '--appendonly',
+      'no'
+    ], { stdio: 'ignore' });
+    await new Promise((resolve, reject) => {
+      const deadline = Date.now() + 5000;
+      const tryConnect = () => {
+        if (Date.now() > deadline) return reject(new Error('Redis did not start'));
+        const socket = net.createConnection({ host: '127.0.0.1', port }, () => {
+          socket.end();
+          resolve();
+        });
+        socket.on('error', () => setTimeout(tryConnect, 100));
+      };
+      tryConnect();
+    });
+
+    const script = `
+      const redis=require('./src/config/redis');
+      process.env.REDIS_URL=${JSON.stringify(`redis://127.0.0.1:${port}`)};
+      process.env.REDIS_REQUIRED='true';
+      process.env.REDIS_FALLBACK_POLICY='fail_closed';
+      (async()=>{
+        await redis.connectRedis();
+        const lease=await redis.acquireCommentaryLease(
+          'distributed-commentary',
+          process.argv[1],
+          15000
+        );
+        if (process.argv[2] === 'owner') {
+          await redis.recordCommentaryFailure(
+            'distributed-commentary',
+            '429',
+            2000,
+            3,
+            30000
+          );
+          console.log('OWNER_READY:' + JSON.stringify(lease));
+          await new Promise((resolve)=>setTimeout(resolve, 6000));
+          await redis.releaseCommentaryLease(
+            'distributed-commentary',
+            process.argv[1]
+          );
+        } else {
+          const control=await redis.getCommentaryControlState(
+            'distributed-commentary'
+          );
+          console.log('SECOND_RESULT:' + JSON.stringify({lease, control}));
+        }
+        await redis.closeRedis();
+      })().catch((error)=>{
+        console.error(error?.name || 'Error');
+        process.exitCode=1;
+      });
+    `;
+    const owner = spawn(process.execPath, ['-e', script, 'owner-token', 'owner'], {
+      cwd: process.cwd(),
+      env: { ...process.env },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    let ownerOutput = '';
+    const ownerExit = new Promise((resolve, reject) => {
+      owner.on('exit', (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(ownerOutput || 'Owner process failed'));
+      });
+    });
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Owner did not acquire lease')), 5000);
+      owner.stdout.on('data', (chunk) => {
+        ownerOutput += chunk.toString();
+        if (ownerOutput.includes('OWNER_READY')) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      owner.stderr.on('data', (chunk) => {
+        ownerOutput += chunk.toString();
+      });
+    });
+
+    const second = spawnSync(process.execPath, [
+      '-e',
+      script,
+      'second-token',
+      'second'
+    ], {
+      cwd: process.cwd(),
+      env: { ...process.env },
+      encoding: 'utf8',
+      timeout: 5000
+    });
+    expect(second.status).toBe(0);
+    expect(second.stdout).toContain('SECOND_RESULT');
+    const secondResult = JSON.parse(
+      second.stdout.match(/SECOND_RESULT:(\{.*\})/)[1]
+    );
+    expect(secondResult.lease).toMatchObject({
+      acquired: false,
+      redis: true,
+      reason: 'lease_held'
+    });
+    expect(secondResult.control.blocked).toBe(true);
+
+    await Promise.race([
+      ownerExit,
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error('Owner did not exit')), 12000)
+      )
+    ]);
+    server.kill();
   }, 20000);
 
   test('configured Redis unavailable in fail_closed mode rejects simulator ownership', async () => {

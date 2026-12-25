@@ -4,6 +4,7 @@ require('dotenv').config({ path: path.resolve(__dirname, '../../../.env') });
 const { validateEnvironment } = require('../config/env');
 const { connectDatabase, disconnectDatabase } = require('../config/database');
 const User = require('../models/User');
+const { safeErrorDiagnostics } = require('../utils/safeErrorDiagnostics');
 
 async function bootstrapAdmin() {
   validateEnvironment();
@@ -29,7 +30,9 @@ async function bootstrapAdmin() {
 
 if (require.main === module) {
   bootstrapAdmin().catch((error) => {
-    console.error('Admin bootstrap failed:', error.message);
+    console.error(JSON.stringify(safeErrorDiagnostics(error, {
+      event: 'admin_bootstrap_failed'
+    })));
     process.exitCode = 1;
   });
 }

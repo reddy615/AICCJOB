@@ -5,6 +5,7 @@ const Ball = require('../models/Ball');
 const Match = require('../models/Match');
 const User = require('../models/User');
 const getAllowedOrigins = require('../config/allowedOrigins');
+const { safeErrorDiagnostics } = require('../utils/safeErrorDiagnostics');
 const { iterateRealtimeReplay } = require('./matchService');
 
 const MATCH_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -150,7 +151,11 @@ async function synchronize(state) {
       return;
     }
   })().catch((error) => {
-    console.error('Socket replay failed:', error);
+    console.error(JSON.stringify(safeErrorDiagnostics(error, {
+      event: 'socket_replay_failed',
+      matchId: state.matchId,
+      socketId: state.socket.id
+    })));
     emitProtocolError(state.socket, 'REPLAY_FAILED', 'Unable to recover match history');
     state.socket.disconnect(true);
   }).finally(() => {
@@ -251,7 +256,11 @@ function registerSocket(socket) {
   void Promise.resolve(socket.join(`match:${matchId}`))
     .then(() => synchronize(state))
     .catch((error) => {
-      console.error('Socket room initialization failed:', error);
+      console.error(JSON.stringify(safeErrorDiagnostics(error, {
+        event: 'socket_room_initialization_failed',
+        matchId,
+        socketId: socket.id
+      })));
       emitProtocolError(socket, 'ROOM_JOIN_FAILED', 'Unable to join match room');
       socket.disconnect(true);
     });

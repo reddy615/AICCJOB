@@ -9,6 +9,7 @@ const predictionRoutes = require('./routes/predictionRoutes');
 const chatRoutes = require('./routes/chatRoutes');
 const notFound = require('./middleware/notFound');
 const errorHandler = require('./middleware/errorHandler');
+const requestContext = require('./middleware/requestContext');
 const getAllowedOrigins = require('./config/allowedOrigins');
 const AppError = require('./utils/AppError');
 
@@ -16,6 +17,7 @@ const app = express();
 const allowedOrigins = getAllowedOrigins();
 
 app.disable('x-powered-by');
+app.use(requestContext);
 app.use(helmet());
 app.use(cors({
   origin(origin, callback) {

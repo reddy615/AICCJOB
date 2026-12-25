@@ -1,5 +1,12 @@
 const API_VERSION = 'v1beta';
 const ENDPOINT_HOSTNAME = 'generativelanguage.googleapis.com';
+const MAX_GEMINI_ATTEMPTS = 3;
+const RETRY_BASE_DELAY_MS = 250;
+const RETRY_MAX_DELAY_MS = 2000;
+const RETRY_JITTER_MS = 100;
+const RETRY_AFTER_MAX_MS = 2000;
+const COMMENTARY_COOLDOWN_MAX_MS = 86400000;
+const DEFAULT_GEMINI_TIMEOUT_MS = 8000;
 
 function sanitizeDiagnosticValue(value) {
   if (typeof value !== 'string') return value;
@@ -81,6 +88,65 @@ function getSafeNetworkDetails(error) {
   };
 }
 
+function parseRetryAfterMs(
+  headers,
+  nowMs = Date.now(),
+  maximumMs = RETRY_AFTER_MAX_MS
+) {
+  const retryAfter = headers?.get?.('retry-after');
+  if (typeof retryAfter !== 'string' || !retryAfter.trim()) return undefined;
+  const seconds = Number(retryAfter);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(seconds * 1000, maximumMs);
+  }
+  const retryAt = Date.parse(retryAfter);
+  if (!Number.isFinite(retryAt)) return undefined;
+  return Math.min(Math.max(0, retryAt - nowMs), maximumMs);
+}
+
+function parseGoogleRetryAfterMs(details, maximumMs = COMMENTARY_COOLDOWN_MAX_MS) {
+  const retryInfo = details?.find((detail) =>
+    typeof detail?.['@type'] === 'string' &&
+    detail['@type'].endsWith('RetryInfo')
+  );
+  const retryDelay = retryInfo?.retryDelay;
+  if (typeof retryDelay !== 'string') return undefined;
+  const seconds = Number(retryDelay.replace(/s$/i, ''));
+  if (!Number.isFinite(seconds) || seconds < 0) return undefined;
+  return Math.min(seconds * 1000, maximumMs);
+}
+
+function getGeminiRetryDelayMs(attempt, random = Math.random) {
+  const exponentialDelay = RETRY_BASE_DELAY_MS * (2 ** (attempt - 1));
+  const jitter = Math.floor(random() * RETRY_JITTER_MS);
+  return Math.min(exponentialDelay + jitter, RETRY_MAX_DELAY_MS);
+}
+
+function isRetryableGeminiError(error) {
+  const diagnostics = error?.geminiDiagnostics;
+  return diagnostics?.httpStatusCode === 503 ||
+    diagnostics?.googleApiErrorStatus === 'UNAVAILABLE';
+}
+
+function waitForGeminiRetry(delayMs, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason || new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, delayMs);
+    function onAbort() {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+      reject(signal.reason || new DOMException('Aborted', 'AbortError'));
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 function createGeminiDiagnostics({
   model,
   httpStatusCode,
@@ -89,10 +155,12 @@ function createGeminiDiagnostics({
   googleApiError,
   error,
   timeoutMs,
-  timeoutPhase
+  timeoutPhase,
+  retryAfterMs
 }) {
   const networkDetails = getSafeNetworkDetails(error);
   const isTimeout = error?.name === 'TimeoutError';
+  const isCancelled = error?.name === 'AbortError';
   return {
     httpStatusCode,
     googleApiErrorCode: googleApiError?.googleApiErrorCode,
@@ -107,6 +175,8 @@ function createGeminiDiagnostics({
     providerResponseReceived,
     timeoutMs,
     timeoutPhase,
+    cancelled: isCancelled,
+    retryAfterMs,
     timeoutClassification: isTimeout
       ? timeoutPhase === 'response_body'
         ? 'response_body_timeout'
@@ -155,6 +225,7 @@ async function createGeminiHttpError(response, model, timeoutMs) {
       providerResponseReceived: true
     });
   }
+  const googleApiError = extractGoogleApiError(payload);
   const error = new Error('Gemini returned an unsuccessful response');
   error.name = 'GeminiProviderError';
   error.geminiDiagnostics = createGeminiDiagnostics({
@@ -162,9 +233,71 @@ async function createGeminiHttpError(response, model, timeoutMs) {
     httpStatusCode: response.status,
     requestReachedProvider: true,
     providerResponseReceived: true,
-    googleApiError: extractGoogleApiError(payload)
+    retryAfterMs:
+      parseRetryAfterMs(response?.headers, Date.now(), COMMENTARY_COOLDOWN_MAX_MS) ??
+      parseGoogleRetryAfterMs(googleApiError.googleApiErrorDetails),
+    googleApiError
   });
   return error;
+}
+
+async function fetchGeminiWithRetry({
+  endpoint,
+  options,
+  model,
+  timeoutMs,
+  signal,
+  fetchImpl = fetch,
+  wait = waitForGeminiRetry,
+  random = Math.random,
+  now = Date.now
+}) {
+  let response;
+  for (let attempt = 1; attempt <= MAX_GEMINI_ATTEMPTS; attempt += 1) {
+    try {
+      const timeoutSignal = AbortSignal.timeout(timeoutMs);
+      const requestSignal = signal
+        ? AbortSignal.any([signal, timeoutSignal])
+        : timeoutSignal;
+      response = await fetchImpl(endpoint, {
+        ...options,
+        signal: requestSignal
+      });
+    } catch (error) {
+      throw attachGeminiDiagnostics(error, {
+        model,
+        timeoutMs,
+        timeoutPhase: 'connection_or_response_headers'
+      });
+    }
+
+    if (response.ok) return response;
+
+    const retryAfterMs = parseRetryAfterMs(response?.headers, now());
+    let error;
+    try {
+      error = await createGeminiHttpError(response, model, timeoutMs);
+    } catch (responseError) {
+      throw responseError;
+    }
+    error.geminiDiagnostics.retryAttempts = attempt;
+    if (!isRetryableGeminiError(error) ||
+        attempt === MAX_GEMINI_ATTEMPTS) {
+      throw error;
+    }
+
+    const delayMs = retryAfterMs ?? getGeminiRetryDelayMs(attempt, random);
+    error.geminiDiagnostics.retryDelayMs = delayMs;
+    try {
+      await (signal ? wait(delayMs, signal) : wait(delayMs));
+    } catch (error) {
+      throw attachGeminiDiagnostics(error, {
+        model,
+        timeoutMs,
+        timeoutPhase: 'retry_wait'
+      });
+    }
+  }
 }
 
 module.exports = {
@@ -172,5 +305,11 @@ module.exports = {
   ENDPOINT_HOSTNAME,
   attachGeminiDiagnostics,
   createGeminiHttpError,
-  readGeminiJsonResponse
+  readGeminiJsonResponse,
+  fetchGeminiWithRetry,
+  isRetryableGeminiError,
+  parseRetryAfterMs,
+  parseGoogleRetryAfterMs,
+  getGeminiRetryDelayMs,
+  DEFAULT_GEMINI_TIMEOUT_MS
 };

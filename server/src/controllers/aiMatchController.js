@@ -3,14 +3,21 @@ const { askMatch } = require('../services/askMatchService');
 const { getCommentaryHistory } = require('../services/commentaryService');
 const Match = require('../models/Match');
 const AppError = require('../utils/AppError');
+const { createRequestCancellation } = require('../utils/requestCancellation');
 
 exports.ask = asyncHandler(async (req, res) => {
-  const result = await askMatch({
-    matchId: req.params.id,
-    question: req.body.question,
-    match: req.match
-  });
-  res.status(200).json(result);
+  const cancellation = createRequestCancellation(req, res);
+  try {
+    const result = await askMatch({
+      matchId: req.params.id,
+      question: req.body.question,
+      match: req.match,
+      signal: cancellation.signal
+    });
+    res.status(200).json(result);
+  } finally {
+    cancellation.cleanup();
+  }
 });
 
 exports.getCommentary = asyncHandler(async (req, res) => {

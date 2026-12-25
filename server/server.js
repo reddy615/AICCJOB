@@ -14,6 +14,7 @@ const SimulatorFence = require('./src/models/SimulatorFence');
 const { startSimulation, stopSimulation } = require('./src/services/ballSimulatorService');
 const { initializeSocketServer, closeSocketServer } = require('./src/services/socketService');
 const { connectRedis, closeRedis } = require('./src/config/redis');
+const { safeErrorDiagnostics } = require('./src/utils/safeErrorDiagnostics');
 
 async function startServer() {
   validateEnvironment();
@@ -69,19 +70,25 @@ async function startServer() {
     try {
       await stopSimulation('demo');
     } catch (error) {
-      console.error('Failed to stop demo simulation:', error);
+      console.error(JSON.stringify(safeErrorDiagnostics(error, {
+        event: 'shutdown_stop_simulation_failed'
+      })));
       process.exitCode = 1;
     }
     try {
       await drainCommentaryQueue();
     } catch (error) {
-      console.error('Failed to drain commentary work:', error);
+      console.error(JSON.stringify(safeErrorDiagnostics(error, {
+        event: 'shutdown_drain_commentary_failed'
+      })));
       process.exitCode = 1;
     }
     try {
       await closeSocketServer();
     } catch (error) {
-      console.error('Failed to close Socket.IO and HTTP server:', error);
+      console.error(JSON.stringify(safeErrorDiagnostics(error, {
+        event: 'shutdown_close_socket_failed'
+      })));
       process.exitCode = 1;
       server.close();
     }
@@ -91,19 +98,25 @@ async function startServer() {
         server.close(resolve);
       });
     } catch (error) {
-      console.error('Failed to close HTTP server:', error);
+      console.error(JSON.stringify(safeErrorDiagnostics(error, {
+        event: 'shutdown_close_http_failed'
+      })));
       process.exitCode = 1;
     }
     try {
       await closeRedis();
     } catch (error) {
-      console.error('Failed to close Redis clients:', error);
+      console.error(JSON.stringify(safeErrorDiagnostics(error, {
+        event: 'shutdown_close_redis_failed'
+      })));
       process.exitCode = 1;
     }
     try {
       await disconnectDatabase();
     } catch (error) {
-      console.error('Failed to disconnect from MongoDB:', error);
+      console.error(JSON.stringify(safeErrorDiagnostics(error, {
+        event: 'shutdown_disconnect_mongo_failed'
+      })));
       process.exitCode = 1;
     }
   };
@@ -115,7 +128,9 @@ async function startServer() {
 
 if (require.main === module) {
   startServer().catch((error) => {
-    console.error('Failed to start Krikbuzz Live API:', error.message);
+    console.error(JSON.stringify(safeErrorDiagnostics(error, {
+      event: 'server_start_failed'
+    })));
     process.exitCode = 1;
   });
 }

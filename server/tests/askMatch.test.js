@@ -126,6 +126,7 @@ jest.mock('../src/services/socketService', () => ({
 const jwt = require('jsonwebtoken');
 const request = require('supertest');
 const app = require('../src/app');
+const { askMatch } = require('../src/services/askMatchService');
 
 const SECRET = 'ask-match-test-secret-with-at-least-thirty-two-characters';
 
@@ -217,6 +218,26 @@ beforeEach(() => {
 });
 
 describe('Ask the Match API', () => {
+  test('propagates request cancellation to the Gemini provider', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    mockBalls.push(ball({ seq: 1, overNumber: 0, runs: 0, batsmanRuns: 0 }));
+    mockAnswerQuestion.mockRejectedValue(
+      Object.assign(new Error('request aborted'), { name: 'AbortError' })
+    );
+
+    await expect(askMatch({
+      matchId: 'demo',
+      question: 'Describe the recent play.',
+      match: mockMatches.get('demo'),
+      signal: controller.signal
+    })).rejects.toMatchObject({ name: 'AbortError' });
+
+    expect(mockAnswerQuestion).toHaveBeenCalledWith(expect.objectContaining({
+      signal: controller.signal
+    }));
+  });
+
   test('requires authentication and validates question text and match ID', async () => {
     const userId = String(mockUserId).padStart(24, '0');
     await request(app).post('/api/matches/demo/ask')
