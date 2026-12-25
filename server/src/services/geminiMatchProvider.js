@@ -1,4 +1,11 @@
 const MAX_RESPONSE_LENGTH = 1000;
+const {
+  API_VERSION,
+  ENDPOINT_HOSTNAME,
+  attachGeminiDiagnostics,
+  createGeminiHttpError,
+  readGeminiJsonResponse
+} = require('./geminiProviderDiagnostics');
 
 const COMMENTARY_SCHEMA = {
   type: 'OBJECT',
@@ -28,28 +35,37 @@ async function generateStructuredText({ instruction, input, schema, field, maxLe
   if (!apiKey || !model) throw new Error('Gemini match assistance is not configured');
 
   const endpoint =
-    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+    `https://${ENDPOINT_HOSTNAME}/${API_VERSION}/models/${encodeURIComponent(model)}:generateContent`;
   const timeoutMs = Number(process.env.GEMINI_TIMEOUT_MS) || 8000;
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey
-    },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: instruction }] },
-      contents: [{ role: 'user', parts: [{ text: input }] }],
-      generationConfig: {
-        temperature: 0.2,
-        responseMimeType: 'application/json',
-        responseSchema: schema
-      }
-    }),
-    signal: AbortSignal.timeout(timeoutMs)
-  });
-  if (!response.ok) throw new Error('Gemini returned an unsuccessful response');
+  let response;
+  try {
+    response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey
+      },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: instruction }] },
+        contents: [{ role: 'user', parts: [{ text: input }] }],
+        generationConfig: {
+          temperature: 0.2,
+          responseMimeType: 'application/json',
+          responseSchema: schema
+        }
+      }),
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+  } catch (error) {
+    throw attachGeminiDiagnostics(error, {
+      model,
+      timeoutMs,
+      timeoutPhase: 'connection_or_response_headers'
+    });
+  }
+  if (!response.ok) throw await createGeminiHttpError(response, model, timeoutMs);
 
-  const result = await response.json();
+  const result = await readGeminiJsonResponse(response, model, timeoutMs);
   if (!Array.isArray(result?.candidates) || result.candidates.length !== 1) {
     throw new Error('Gemini returned an invalid candidate count');
   }

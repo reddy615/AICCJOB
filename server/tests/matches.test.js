@@ -1,4 +1,5 @@
 const mockMatches = new Map();
+const mockSimulatorFences = new Map();
 const mockInnings = new Map();
 const mockBalls = [];
 const mockUsers = new Map();
@@ -7,6 +8,10 @@ const mockPublishCommittedBall = jest.fn();
 const mockPublishMatchEvent = jest.fn();
 const mockScheduleCommentary = jest.fn();
 const mockSimulateDelivery = jest.fn();
+const mockAcquireSimulationLock = jest.fn();
+const mockRenewSimulationLock = jest.fn();
+const mockReleaseSimulationLock = jest.fn();
+let mockRedisConfigured = false;
 let mockId = 0;
 
 jest.mock('../src/services/socketService', () => ({
@@ -16,6 +21,13 @@ jest.mock('../src/services/socketService', () => ({
 
 jest.mock('../src/services/commentaryService', () => ({
   scheduleCommentary: (...args) => mockScheduleCommentary(...args)
+}));
+
+jest.mock('../src/config/redis', () => ({
+  acquireSimulationLock: (...args) => mockAcquireSimulationLock(...args),
+  renewSimulationLock: (...args) => mockRenewSimulationLock(...args),
+  releaseSimulationLock: (...args) => mockReleaseSimulationLock(...args),
+  configured: () => mockRedisConfigured
 }));
 
 jest.mock('../src/utils/cricketSimulator', () => ({
@@ -55,8 +67,29 @@ function mockQuery(getValue) {
   return query;
 }
 
+function mockFindOneAndUpdateFence(filter, update) {
+  return mockQuery(() => {
+    const fence = mockSimulatorFences.get(filter.matchId);
+    if (!fence) return null;
+    if (filter.generation?.$lt !== undefined) {
+      if (fence.generation >= filter.generation.$lt) return null;
+      fence.generation += update.$inc.generation;
+      fence.ownerToken = update.$set.ownerToken;
+      return { ...fence };
+    }
+    if (fence.generation !== filter.generation ||
+        fence.ownerToken !== filter.ownerToken) return null;
+    fence.deliverySerial += update.$inc.deliverySerial;
+    return { ...fence };
+  });
+}
+
 function mockMatchDocument(data) {
-  const document = { ...data };
+  const document = {
+    simulatorFenceGeneration: 0,
+    simulatorFenceOwner: null,
+    ...data
+  };
   document.save = jest.fn(async () => {
     mockMatches.set(document.matchId, document);
     return document;
@@ -102,12 +135,48 @@ jest.mock('../src/models/Match', () => ({
     mockMatches.set(match.matchId, match);
     return match;
   }),
-  findOneAndUpdate: jest.fn(async ({ matchId }, update) => {
+  findOneAndUpdate: jest.fn(async (filter, update) => {
+    const { matchId } = filter;
     const match = mockMatches.get(matchId);
     if (!match) return null;
+    if (filter.$or && !filter.$or.some((condition) => {
+      if (condition.simulatorFenceGeneration?.$lt !== undefined) {
+        return match.simulatorFenceGeneration < condition.simulatorFenceGeneration.$lt;
+      }
+      if (condition.simulatorFenceGeneration?.$exists === false) {
+        return match.simulatorFenceGeneration === undefined;
+      }
+      return match.simulatorFenceGeneration === condition.simulatorFenceGeneration &&
+        match.simulatorFenceOwner === condition.simulatorFenceOwner;
+    })) return null;
     match.lastSeq += update.$inc.lastSeq;
+    Object.assign(match, update.$set || {});
     return match;
   })
+}));
+
+jest.mock('../src/models/SimulatorFence', () => ({
+  init: jest.fn(async () => {}),
+  updateOne: jest.fn(async (filter, update) => {
+    const { matchId } = filter;
+    let fence = mockSimulatorFences.get(matchId);
+    if (!fence) {
+      fence = {
+        matchId,
+        generation: update.$max.generation,
+        ownerToken: null,
+        deliverySerial: 0
+      };
+      mockSimulatorFences.set(matchId, fence);
+    } else {
+      fence.generation = Math.max(fence.generation, update.$max.generation);
+    }
+    return { matchedCount: 1 };
+  }),
+  findOne: jest.fn(({ matchId }) => mockQuery(() =>
+    mockSimulatorFences.get(matchId) || null
+  )),
+  findOneAndUpdate: jest.fn(mockFindOneAndUpdateFence)
 }));
 
 jest.mock('../src/models/Innings', () => ({
@@ -230,6 +299,7 @@ const mongoose = require('mongoose');
 const app = require('../src/app');
 const matchService = require('../src/services/matchService');
 const {
+  allocateSimulatorFence,
   isSimulationRunning,
   simulateOneDelivery,
   startSimulation,
@@ -281,6 +351,7 @@ beforeAll(async () => {
 beforeEach(async () => {
   require('../src/models/Ball').create.mockClear();
   mockMatches.clear();
+  mockSimulatorFences.clear();
   mockInnings.clear();
   mockBalls.splice(0, mockBalls.length);
   mockUsers.clear();
@@ -288,6 +359,14 @@ beforeEach(async () => {
   mockPublishCommittedBall.mockClear();
   mockPublishMatchEvent.mockClear();
   mockScheduleCommentary.mockClear();
+  mockAcquireSimulationLock.mockReset().mockImplementation(async (_matchId, token) => ({
+    acquired: true, redis: false, token
+  }));
+  mockRenewSimulationLock.mockReset();
+  mockReleaseSimulationLock.mockReset().mockResolvedValue(true);
+  const fenceModel = require('../src/models/SimulatorFence');
+  fenceModel.findOneAndUpdate.mockReset().mockImplementation(mockFindOneAndUpdateFence);
+  mockRedisConfigured = false;
   mockSimulateDelivery.mockReset();
   mockSimulateDelivery.mockImplementation((innings) => ({
     batter: innings.onStrike,
@@ -376,6 +455,116 @@ describe('demo match lifecycle and read APIs', () => {
 });
 
 describe('delivery persistence and simulation API', () => {
+  test('preserves an existing durable fencing generation during allocation', async () => {
+    demoMatch().simulatorFenceGeneration = 100;
+    mockSimulatorFences.set('demo', {
+      matchId: 'demo',
+      generation: 105,
+      ownerToken: 'previous-owner',
+      deliverySerial: 0
+    });
+
+    const generation = await allocateSimulatorFence('demo', 'new-owner');
+
+    expect(generation).toBe(106);
+    expect(mockSimulatorFences.get('demo')).toMatchObject({
+      generation: 106,
+      ownerToken: 'new-owner'
+    });
+  });
+
+  test('releases the Redis lock when durable fence allocation fails', async () => {
+    const fenceModel = require('../src/models/SimulatorFence');
+    mockAcquireSimulationLock.mockImplementation(async (_matchId, token) => ({
+      acquired: true,
+      redis: true,
+      token
+    }));
+    mockRenewSimulationLock.mockResolvedValue(true);
+    fenceModel.findOneAndUpdate.mockRejectedValueOnce(new Error('majority write failed'));
+
+    await expect(simulateOneDelivery('demo')).rejects.toThrow('majority write failed');
+    expect(session.withTransaction).not.toHaveBeenCalled();
+    expect(mockBalls).toHaveLength(0);
+    expect(mockReleaseSimulationLock).toHaveBeenCalledWith(
+      'demo', mockAcquireSimulationLock.mock.calls[0][1]
+    );
+  });
+
+  test('reuses the same durable owner generation when a mocked transaction callback retries', async () => {
+    const fenceModel = require('../src/models/SimulatorFence');
+    const match = demoMatch();
+    const innings = mockInnings.get(inningKey());
+    const fenceGeneration = await allocateSimulatorFence('demo', 'retry-owner');
+    const matchSnapshot = {
+      lastSeq: match.lastSeq,
+      simulatorFenceGeneration: match.simulatorFenceGeneration,
+      simulatorFenceOwner: match.simulatorFenceOwner
+    };
+    const inningsSnapshot = {
+      totalRuns: innings.totalRuns,
+      wickets: innings.wickets,
+      legalBalls: innings.legalBalls,
+      totalBalls: innings.totalBalls,
+      runRate: innings.runRate
+    };
+    const fence = mockSimulatorFences.get('demo');
+    const deliverySerial = fence.deliverySerial;
+    const initialBallCount = mockBalls.length;
+    const fenceChecks = [];
+    fenceModel.findOneAndUpdate.mockImplementation((filter, update) => {
+      fenceChecks.push({ ...filter });
+      return mockQuery(() => {
+        const currentFence = mockSimulatorFences.get(filter.matchId);
+        if (currentFence.generation !== filter.generation ||
+            currentFence.ownerToken !== filter.ownerToken) return null;
+        currentFence.deliverySerial += update.$inc.deliverySerial;
+        return currentFence;
+      });
+    });
+    session.withTransaction.mockImplementation(async (operation) => {
+      await operation();
+      Object.assign(match, matchSnapshot);
+      Object.assign(innings, inningsSnapshot);
+      mockBalls.splice(initialBallCount);
+      fence.deliverySerial = deliverySerial;
+      await operation();
+    });
+
+    const ball = await require('../src/services/ballSimulatorService').persistDelivery(
+      'demo',
+      { token: 'retry-owner', fencingGeneration: fenceGeneration }
+    );
+
+    expect(ball.seq).toBe(1);
+    expect(mockBalls).toHaveLength(1);
+    expect(mockPublishCommittedBall).toHaveBeenCalledTimes(1);
+    expect(fenceChecks).toHaveLength(2);
+    expect(fenceChecks).toEqual([
+      { matchId: 'demo', generation: fenceGeneration, ownerToken: 'retry-owner' },
+      { matchId: 'demo', generation: fenceGeneration, ownerToken: 'retry-owner' }
+    ]);
+  });
+
+  test('stops before persistence when Redis lease renewal fails', async () => {
+    mockAcquireSimulationLock.mockResolvedValue({
+      acquired: true,
+      redis: true,
+      token: 'stale-owner',
+      fencingGeneration: 101
+    });
+    mockRenewSimulationLock.mockResolvedValue(false);
+
+    await expect(simulateOneDelivery('demo')).rejects.toThrow(
+      'Redis simulation ownership lease was lost'
+    );
+    expect(session.withTransaction).not.toHaveBeenCalled();
+    expect(mockBalls).toHaveLength(0);
+    expect(mockReleaseSimulationLock).toHaveBeenCalledWith(
+      'demo', mockAcquireSimulationLock.mock.calls[0][1]
+    );
+  });
+
   test('persists deliveries with unique increasing sequences under concurrent requests', async () => {
     const [first, second] = await Promise.all([
       simulateOneDelivery('demo'),
@@ -963,8 +1152,8 @@ describe('delivery persistence and simulation API', () => {
   });
 
   test('allows one active simulation loop and resumes without replacing saved state', async () => {
-    expect(startSimulation('demo', 2500)).toBe(true);
-    expect(startSimulation('demo', 2500)).toBe(false);
+    expect(startSimulation('demo', 3000)).toBe(true);
+    expect(startSimulation('demo', 3000)).toBe(false);
     expect(isSimulationRunning('demo')).toBe(true);
     await stopSimulation('demo');
     expect(isSimulationRunning('demo')).toBe(false);
@@ -974,16 +1163,20 @@ describe('delivery persistence and simulation API', () => {
 
   test('schedules sequential delivery attempts at the configured interval', async () => {
     jest.useFakeTimers();
+    const originalInterval = process.env.SIMULATION_INTERVAL_MS;
+    process.env.SIMULATION_INTERVAL_MS = '2500';
     try {
-      startSimulation('demo', 2500);
+      startSimulation('demo');
       await jest.advanceTimersByTimeAsync(0);
       expect(mockBalls).toHaveLength(1);
-      await jest.advanceTimersByTimeAsync(2499);
+      await jest.advanceTimersByTimeAsync(2999);
       expect(mockBalls).toHaveLength(1);
       await jest.advanceTimersByTimeAsync(1);
       expect(mockBalls).toHaveLength(2);
       expect(mockPublishCommittedBall).toHaveBeenCalledTimes(2);
     } finally {
+      if (originalInterval === undefined) delete process.env.SIMULATION_INTERVAL_MS;
+      else process.env.SIMULATION_INTERVAL_MS = originalInterval;
       await stopSimulation('demo');
       jest.useRealTimers();
     }
@@ -1001,7 +1194,7 @@ describe('delivery persistence and simulation API', () => {
 
     jest.useFakeTimers();
     try {
-      startSimulation('demo', 2500);
+      startSimulation('demo', 3000);
       await jest.advanceTimersByTimeAsync(0);
       expect(Ball.create).toHaveBeenCalledTimes(1);
 

@@ -1,4 +1,5 @@
-require('dotenv').config();
+const path = require('path');
+require('dotenv').config({ path: path.resolve(__dirname, '../../../.env') });
 
 const { validateEnvironment } = require('../config/env');
 const { connectDatabase, disconnectDatabase } = require('../config/database');

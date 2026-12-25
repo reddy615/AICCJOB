@@ -30,7 +30,6 @@ krikbuzz-live/
 │   │   ├── App.jsx
 │   │   ├── main.jsx
 │   │   └── index.css
-│   ├── .env.example
 │   └── package.json
 ├── server/
 │   ├── src/
@@ -44,7 +43,6 @@ krikbuzz-live/
 │   │   ├── utils/
 │   │   └── validators/
 │   ├── tests/
-│   ├── .env.example
 │   ├── server.js
 │   └── package.json
 ├── .gitignore
@@ -64,7 +62,7 @@ npm --prefix client install
 
 ## Environment configuration
 
-Copy `server/.env.example` to `server/.env` and configure:
+The project uses exactly one environment file: the repository-root `.env`. Create it at the repository root and keep backend secrets there. Do not create additional environment files.
 
 ```dotenv
 PORT=5000
@@ -76,24 +74,28 @@ CLIENT_ORIGIN=http://localhost:5173
 ADMIN_EMAIL=
 ADMIN_PASSWORD=
 SIMULATION_ENABLED=true
-SIMULATION_INTERVAL_MS=2500
+SIMULATION_INTERVAL_MS=3000
 GEMINI_API_KEY=
 GEMINI_MODEL=
+REDIS_REQUIRED=false
+REDIS_FALLBACK_POLICY=fail_closed
 ```
 
-Set `MONGO_URI` and a random `JWT_SECRET` of at least 32 characters. `JWT_EXPIRES_IN` accepts a jsonwebtoken duration (for example `1h` or `1d`). `CLIENT_ORIGIN` may contain a comma-separated allowlist. Admin bootstrap also requires a valid `ADMIN_EMAIL` and an `ADMIN_PASSWORD` between 12 and 72 characters. Never commit `.env` files.
+Set `MONGO_URI` and a random `JWT_SECRET` of at least 32 characters. `JWT_EXPIRES_IN` accepts a jsonwebtoken duration (for example `1h` or `1d`). `CLIENT_ORIGIN` may contain a comma-separated allowlist. Admin bootstrap also requires a valid `ADMIN_EMAIL` and an `ADMIN_PASSWORD` between 12 and 72 characters. Never commit the root `.env`.
 
-`SIMULATION_ENABLED` defaults to `true`. `SIMULATION_INTERVAL_MS` defaults to `2500` and must be between 1 and 3000 milliseconds. The interval is measured between sequential simulation attempts; a delivery is persisted before another is started.
+`SIMULATION_ENABLED` defaults to `true`. The demo simulator attempts a delivery every 3000 milliseconds. The interval is measured between sequential simulation attempts; a delivery is persisted before another is started.
 
-Copy `client/.env.example` to `client/.env` if the API is not at its default:
+The frontend reads only explicitly permitted `VITE_*` variables from the same root `.env`. Set `VITE_API_URL` if the API is not at its default:
 
 ```dotenv
 VITE_API_URL=http://localhost:5000
 ```
 
+For Redis fail-closed operation, configure either `REDIS_URL` or `REDIS_HOST` in the same root `.env`. `REDIS_URL` may include the Redis credentials and TLS scheme; alternatively configure `REDIS_HOST`, `REDIS_PORT`, `REDIS_USERNAME`, `REDIS_PASSWORD`, `REDIS_DB`, and `REDIS_TLS`. With `REDIS_REQUIRED=false` and `REDIS_FALLBACK_POLICY=fail_closed`, no Redis endpoint is currently configured, so startup rejects the configuration. This is intentional: fail_closed never permits process-local ownership when Redis is unconfigured. Do not change this policy to `local` unless the deployment is intentionally single-instance.
+
 ## Run the application
 
-Start MongoDB and configure `server/.env`, then from the repository root:
+Start MongoDB and configure the root `.env`, then from the repository root:
 
 ```bash
 npm run dev       # API and Vite client together
@@ -111,7 +113,7 @@ User passwords are hashed with bcrypt (12 salt rounds); API responses never incl
 
 Create an admin separately from public registration:
 
-1. Set `ADMIN_EMAIL` and `ADMIN_PASSWORD` in `server/.env`.
+1. Set `ADMIN_EMAIL` and `ADMIN_PASSWORD` in the root `.env`.
 2. Run `npm --prefix server run bootstrap-admin`.
 
 The bootstrap command creates one admin account and refuses to modify an existing account. Do not expose this command or its environment configuration to the public. Public signup ignores client-supplied roles and always creates a `fan`.
@@ -163,7 +165,7 @@ The React dashboard includes an accessible connection status and a bounded recen
 
 ### Scaling and performance
 
-The current room broadcast is local to one Socket.IO server instance. The simulator lock and publication deduplication are also process-local. Running multiple backend instances requires a distributed Socket.IO adapter/pub-sub mechanism and coordinated simulation; Redis is intentionally not included in this phase.
+With Redis configured, room broadcasts use the Redis Socket.IO adapter and simulator ownership is protected by Redis leases plus MongoDB fencing. Without Redis, the server uses the documented single-instance local mode; explicit `REDIS_FALLBACK_POLICY=local` does not provide cross-instance limits or simulator ownership.
 
 Run `npm --prefix server test -- tests/socket.test.js` to execute controlled Socket.IO tests, including 50 simultaneous local clients and a measured single-ball delivery latency. This verifies the test process and its mocked persistence only; it is not a production or multi-instance one-second latency guarantee. Production load testing should run against the intended network and MongoDB deployment and measure p50/p95/p99 delivery latency and memory under sustained traffic.
 
@@ -181,9 +183,15 @@ REDIS_REQUIRED=true
 REDIS_FALLBACK_POLICY=fail_closed
 ```
 
-`REDIS_REQUIRED=false` permits a single-instance deployment without Redis. `REDIS_REQUIRED=true` rejects startup if Redis cannot connect. `REDIS_FALLBACK_POLICY=fail_closed` makes chat and Ask the Match unavailable when Redis is configured but unavailable, preventing a distributed rate-limit bypass. `local` permits process-local fallback where Redis was intentionally absent or unavailable; it does not provide cross-instance limits.
+`REDIS_REQUIRED=true` rejects startup unless both Redis clients connect, and prevents local fallback after a disconnect. `REDIS_FALLBACK_POLICY=fail_closed` also requires Redis to be configured and available before startup, even when `REDIS_REQUIRED=false`; it never grants process-local simulator ownership. Set `REDIS_FALLBACK_POLICY=local` explicitly for a single-instance deployment without Redis or for intentional process-local fallback. Local mode does not provide cross-instance Socket.IO fanout or shared rate limiting, and readiness reports `distributedProtections: "unavailable"`. If both `REDIS_REQUIRED=true` and `local` are selected, the required-Redis setting takes precedence and unavailable Redis is not bypassed.
 
-Redis-backed chat and Ask the Match limits use atomic sorted-set Lua operations and expire keys after the configured window. Chat remains five messages per rolling ten-second window. Simulator ownership uses a Redis `SET NX PX` lock; lock values are UUIDs and releases are owner-checked with Lua.
+Redis-backed chat and Ask the Match limits use atomic sorted-set Lua operations and expire keys after the configured window. Chat remains five messages per rolling ten-second window. Simulator ownership uses a Redis `SET NX PX` lock with an owner UUID; renewal and release remain owner-checked with Lua.
+
+The configured simulator lease is 120 seconds and is renewed every 30 seconds. Redis coordinates the temporary owner lock only; MongoDB is authoritative for fencing generations. A unique `SimulatorFence` document per match is incremented atomically with `{w: "majority", j: true}` and stores the generation with the owner token. Every delivery transaction conditionally updates that exact generation/owner record and the match, sequence, ball, and innings in the same transaction. A successor allocation conflicts with an in-flight delivery transaction on the counter document; the transaction either serializes first or aborts/retries and then rejects the stale generation. Transaction retries retain the original owner token/generation. Allocated generations are consumed even if the process crashes before delivery; the next owner receives a larger generation. A Redis restart, lost lock key, or Redis failover to older data cannot roll back the MongoDB allocator. The lease is renewed before and during processing; a failed renewal stops further work.
+
+Use a transaction-capable MongoDB replica set. Do not delete `SimulatorFence` documents, lower their generations, or restore only part of the fencing data. The allocator seeds a newly created counter from the Match document’s last accepted generation, but that migration floor cannot recover Redis generations issued but never persisted by the earlier Phase 8.1 implementation. For the Phase 8.2 rollout, stop all Phase 8.1 application instances and wait at least the 120-second simulator lease TTL before starting the new version. For MongoDB disaster recovery, restore the newest consistent Match and `SimulatorFence` data; verify the maximum generation before resuming simulation and never manually lower/reset it.
+
+Redis persistence (`appendonly yes` or managed-service equivalent), a non-evicting policy for non-expiring keys, TLS, and a failover policy that minimizes lock/rate-limit state loss remain recommended for Redis-backed features. They are not the source of fencing monotonicity. If a MongoDB majority-acknowledged counter write cannot be confirmed, the Redis owner lock is released and no delivery proceeds; an ambiguously acknowledged allocation may consume a generation, which is safe. In `fail_closed`, Redis must be connected before startup and both clients must be ready before ownership is granted or restored after reconnection.
 
 Sticky sessions are recommended for Socket.IO only when using polling plus in-memory fallback or a transport without adapter support. With the Redis adapter and WebSocket/polling configured normally, a load balancer should enable session affinity only if its platform requires it for Engine.IO upgrades. Cross-instance replay always remains database-backed.
 
@@ -198,7 +206,7 @@ MONGO_MAX_POOL_SIZE=20
 MONGO_MIN_POOL_SIZE=0
 ```
 
-`GET /api/health` remains the basic `{ "status": "ok" }` liveness contract. `GET /api/ready` reports MongoDB and Redis dependency readiness and HTTP 503 until required dependencies are ready.
+`GET /api/health` remains the basic `{ "status": "ok" }` liveness contract. `GET /api/ready` reports MongoDB and Redis dependency readiness and HTTP 503 until required dependencies are ready. MongoDB is always required. Redis must actually be connected when `REDIS_REQUIRED=true` or `REDIS_FALLBACK_POLICY=fail_closed`, including when Redis is unconfigured. Non-required Redis under explicit `REDIS_FALLBACK_POLICY=local` permits readiness with `redis: "local_fallback"` while reporting `distributedProtections: "unavailable"`. For single-instance local development without Redis, set `REDIS_FALLBACK_POLICY=local`; readiness never reports distributed protections available in that mode.
 
 ### AI provider
 
@@ -206,7 +214,7 @@ Set `GEMINI_API_KEY` and `GEMINI_MODEL` from the deployment secret manager. Set 
 
 ### Deployment
 
-`render.yaml` defines a Render-compatible Node API service with health checks and secret placeholders. The frontend can be deployed separately with `VITE_API_URL` and, when needed, `VITE_SOCKET_URL`. Front deploys must set production origins in `CLIENT_ORIGIN`; never put server secrets in `VITE_*` variables.
+`render.yaml` defines a Render-compatible Node API service with health checks and secret placeholders. Deployment platforms should receive environment variables through their platform environment-variable settings; they do not require a second `.env` file. The frontend can be deployed separately with `VITE_API_URL` and, when needed, `VITE_SOCKET_URL`. Front deploys must set production origins in `CLIENT_ORIGIN`; never put MongoDB, Redis, JWT, admin, or Gemini secrets in `VITE_*` variables.
 
 Recommended topology:
 
@@ -221,7 +229,7 @@ The repository does not include production credentials or run external deploymen
 
 ### Load testing
 
-Run the Node HTTP load probe against an isolated environment:
+Run the Node load probe against an isolated environment. It defaults to localhost and refuses remote targets unless `LOADTEST_ALLOW_REMOTE=true` is explicitly set:
 
 ```bash
 LOADTEST_BASE_URL=http://127.0.0.1:5000 \
@@ -230,7 +238,31 @@ LOADTEST_ITERATIONS=100 \
 npm run test:load
 ```
 
-A k6 scenario is available at `loadtest/k6-load.js` for staged 10, 50, and 100-user REST tests. k6 must be installed and the test must target an isolated deployment.
+Optional Node test switches are `LOADTEST_SOCKET=true`, `LOADTEST_RECONNECT=true`, `LOADTEST_TRIGGER_SIMULATION=true` (requires `LOADTEST_ADMIN_BEARER_TOKEN`), `LOADTEST_CHAT_RATE_LIMIT=true`, and `LOADTEST_ASK_RATE_LIMIT=true`. Set `LOADTEST_BEARER_TOKEN`, `LOADTEST_MATCH_ID`, `LOADTEST_CONCURRENT_USERS`, and `LOADTEST_DURATION_SECONDS` as needed. Socket delivery/replay metrics use the real Socket.IO client; `loadtest/k6-load.js` covers configurable REST concurrency/duration and optional chat/Ask rate-limit requests. These scripts are opt-in probes, not production capacity guarantees. No 100,000-user capacity claim is made.
+
+### Phase 8.1 verification
+
+Run the complete regression suites and frontend build with:
+
+```powershell
+npm --prefix server test
+npm --prefix client test
+npm --prefix client run build
+```
+
+The MongoDB replica-set and application Socket.IO Jest integration tests are gated by `RUN_MONGO_INTEGRATION=true`. For a live Redis + MongoDB replica-set + two independent application Socket.IO process integration run on Windows, place the MongoDB data and binary caches on a volume with at least 500 MB free, then run:
+
+```powershell
+New-Item -ItemType Directory -Force D:\MongoTestData, D:\MongoBinaryCache | Out-Null
+$env:MONGO_TEST_DATA_DIR = 'D:\MongoTestData'
+$env:MONGOMS_DOWNLOAD_DIR = 'D:\MongoBinaryCache'
+$env:RUN_MONGO_INTEGRATION = 'true'
+npm --prefix server test -- --runInBand tests/mongoReplicaSet.test.js tests/applicationSocketIntegration.test.js
+node server\tests\liveIntegration.js
+Remove-Item Env:\MONGO_TEST_DATA_DIR, Env:\MONGOMS_DOWNLOAD_DIR, Env:\RUN_MONGO_INTEGRATION
+```
+
+The live harness requires `redis-server` on `PATH`; MongoDB binaries are downloaded by MongoMemoryServer on first use. It uses temporary MongoDB/Redis services and controlled test accounts/JWTs, verifies durable MongoDB generation allocation across a process crash and Redis restart with lost state, stale-transaction rejection, concurrent allocation and deliveries, sequence continuity, actual application socket authentication/rooms, cross-instance ball/chat delivery, and match isolation. It does not call Gemini or any production endpoint.
 
 Error responses use `{"error":{"message":"…"}}`. Invalid input is HTTP 400, invalid/missing authentication HTTP 401, insufficient permission HTTP 403, duplicate email HTTP 409, and unexpected errors HTTP 500.
 
@@ -431,7 +463,7 @@ Both endpoints return the standard `{"error":{"message":"…"}}` shape on failur
 
 ### Moderation configuration and flow
 
-Krikbuzz Live uses the Gemini API for message classification. Set `GEMINI_API_KEY` to a secret API key and `GEMINI_MODEL` to a supported model identifier in `server/.env`; both values are read from the environment and neither is required to start the API. Chat submissions fail closed with HTTP 503 until moderation is configured and available. Do not commit the key.
+Krikbuzz Live uses the Gemini API for message classification. Set `GEMINI_API_KEY` to a secret API key and `GEMINI_MODEL` to a supported model identifier in the root `.env`; both values are read from the environment and neither is required to start the API. Chat submissions fail closed with HTTP 503 until moderation is configured and available. Do not commit the key.
 
 The backend sends only the message text for classification, marked as untrusted content with a system instruction requiring a structured decision. Responses are validated against the allowed categories. This reduces prompt-injection risk but cannot guarantee that a model will always classify adversarial content correctly. The server still requires a valid structured provider decision and never trusts a client-supplied moderation result. A valid policy violation returns HTTP 422; provider timeouts, provider errors, malformed output, or invalid decisions return HTTP 503. In all rejection/failure cases, the message is neither persisted nor broadcast. Moderation is performed before the MongoDB insert; the saved message is published only after persistence succeeds.
 
@@ -526,7 +558,7 @@ Ask the Match is limited to 5 requests per authenticated user per rolling 10 sec
 
 ### AI configuration and failure behavior
 
-Both features reuse `GEMINI_API_KEY` and `GEMINI_MODEL` in `server/.env`; there is no second provider configuration. Provider requests have an 8-second timeout, strict structured-output validation, and no API key or internal prompt is returned to clients. Commentary provider failure records a `failed` state and does not broadcast commentary; Ask provider failure leaves the live match and scoreboard unaffected. Automated tests mock Gemini and MongoDB. Commentary uniqueness indexes and transaction integration should be verified against the deployment MongoDB before production; no live database is configured in this phase.
+Both features reuse `GEMINI_API_KEY` and `GEMINI_MODEL` in the root `.env`; there is no second provider configuration. Provider requests have an 8-second timeout, strict structured-output validation, and no API key or internal prompt is returned to clients. Commentary provider failure records a `failed` state and does not broadcast commentary; Ask provider failure leaves the live match and scoreboard unaffected. Automated tests mock Gemini and MongoDB. Commentary uniqueness indexes and transaction integration should be verified against the deployment MongoDB before production; no live database is configured in this phase.
 
 ## Tests and production build
 

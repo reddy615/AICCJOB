@@ -16,8 +16,11 @@ async function chatRateLimit(req, res, next) {
         }
         return next();
       }
-      if (redis.status === 'unavailable' && redis.fallbackPolicy === 'fail_closed') {
+      if (redis.fallbackPolicy === 'fail_closed') {
         return next(new AppError('Chat rate limiting is temporarily unavailable', 503));
+      }
+      if (redis.fallbackPolicy !== 'local') {
+        return next(new AppError('Chat rate limiting policy is invalid', 500));
       }
     }
     const result = limiter.consume(req.user?._id);

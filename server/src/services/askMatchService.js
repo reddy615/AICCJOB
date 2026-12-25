@@ -407,7 +407,11 @@ async function askMatch({ matchId, question, match: knownMatch }) {
   let result;
   try {
     result = await answerQuestion({ question: cleanQuestion, context });
-  } catch (_error) {
+  } catch (error) {
+    console.warn(JSON.stringify({
+      event: 'ask_match_gemini_unavailable',
+      geminiDiagnostics: error?.geminiDiagnostics
+    }));
     throw new AppError('Ask the Match is temporarily unavailable', 503);
   }
   if (!isGroundedText(result?.answer, context)) {

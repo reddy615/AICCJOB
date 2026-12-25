@@ -109,8 +109,14 @@ function emitProtocolError(socket, code, message) {
 }
 
 function sendBall(state, payload) {
-  state.socket.emit('ball', payload);
+  const socketSequence = state.socket.data.lastSentSeq;
+  if (Number.isSafeInteger(socketSequence) && socketSequence >= payload.seq) {
+    state.lastSentSeq = Math.max(state.lastSentSeq, socketSequence);
+    return;
+  }
+  state.socket.data.lastSentSeq = payload.seq;
   state.lastSentSeq = payload.seq;
+  state.socket.emit('ball', payload);
 }
 
 async function synchronize(state) {
@@ -172,6 +178,7 @@ function handleRecover(state, request) {
   if (state.syncing) return;
 
   state.lastSentSeq = since;
+  state.socket.data.lastSentSeq = since;
   state.syncing = true;
   void (async () => {
     if (since > 0 && !await Ball.exists({ matchId: state.matchId, seq: since })) {
@@ -199,6 +206,12 @@ function registerSocket(socket) {
     syncPromise: null,
     pendingSeq: since,
     lastRecoveryAt: 0
+  };
+  socket.data.lastSentSeq = since;
+  socket.data.onBallDelivery = (sequence) => {
+    state.syncing = true;
+    state.pendingSeq = Math.max(state.pendingSeq, sequence);
+    void synchronize(state);
   };
   getMatchClients(matchId).set(socket.id, state);
 

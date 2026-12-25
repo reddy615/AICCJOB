@@ -81,13 +81,12 @@ function toBallContext(ball) {
   };
 }
 
-function logGenerationFailure(matchId, ballId, error, stage = 'background') {
+function logGenerationFailure(error, stage = 'background') {
   console.error(JSON.stringify({
     event: 'commentary_generation_failed',
-    matchId,
-    ballId: String(ballId),
     stage,
-    errorName: error?.name || 'Error'
+    errorName: error?.name || 'Error',
+    geminiDiagnostics: error?.geminiDiagnostics
   }));
 }
 
@@ -208,7 +207,7 @@ async function generateCommentaryForBall(ballId) {
     }
     return true;
   } catch (error) {
-    logGenerationFailure(ball.matchId, ball._id, error, stage);
+    logGenerationFailure(error, stage);
     const failed = await Commentary.findOneAndUpdate(
       { _id: record._id, status: 'pending' },
       { $set: { status: 'failed', text: null } },

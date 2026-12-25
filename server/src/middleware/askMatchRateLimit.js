@@ -20,8 +20,11 @@ async function askMatchRateLimit(req, res, next) {
         }
         return next();
       }
-      if (redis.status === 'unavailable' && redis.fallbackPolicy === 'fail_closed') {
+      if (redis.fallbackPolicy === 'fail_closed') {
         return next(new AppError('Ask the Match rate limiting is temporarily unavailable', 503));
+      }
+      if (redis.fallbackPolicy !== 'local') {
+        return next(new AppError('Ask the Match rate limiting policy is invalid', 500));
       }
     }
     return limiter.middleware(req, res, next);

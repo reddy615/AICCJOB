@@ -23,6 +23,8 @@ const matchSchema = new mongoose.Schema({
   bowlingTeam: { type: String, required: true },
   totalOvers: { type: Number, required: true, min: 1 },
   lastSeq: { type: Number, required: true, min: 0, default: 0 },
+  simulatorFenceGeneration: { type: Number, required: true, min: 0, default: 0 },
+  simulatorFenceOwner: { type: String, default: null },
   predictionRevision: { type: Number, required: true, min: 0, default: 0 }
 }, { timestamps: true });
 

@@ -11,19 +11,24 @@ router.get('/ready', (_req, res) => {
   const mongoReady = mongoose.connection.readyState === 1;
   const redis = getRedisStatus();
   const redisRequired = redis.required;
-  const redisReady = !redisRequired
-    ? (!redis.configured || redis.status === 'ready')
-    : redis.status === 'ready';
-  const ready = mongoReady && (redisRequired ? redisReady : true);
+  const redisConnected = redis.configured && redis.ready;
+  const localFallbackAllowed = !redisRequired && redis.fallbackPolicy === 'local';
+  const redisReady = redisConnected || localFallbackAllowed;
+  const ready = mongoReady && redisReady;
   res.status(ready ? 200 : 503).json({
     status: ready ? 'ready' : 'not_ready',
     dependencies: {
       mongodb: mongoReady ? 'ready' : 'unavailable',
       redis: !redis.configured
-        ? 'disabled'
-        : redis.status === 'ready'
+        ? localFallbackAllowed
+          ? 'local_fallback'
+          : 'disabled'
+        : redisConnected
           ? 'ready'
-          : redis.status
+          : localFallbackAllowed
+            ? 'local_fallback'
+            : redis.status,
+      distributedProtections: redisConnected ? 'available' : 'unavailable'
     }
   });
 });

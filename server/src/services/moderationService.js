@@ -30,8 +30,11 @@ async function moderateMessage(text) {
       throw new Error('Moderation provider returned an invalid decision');
     }
     return decision;
-  } catch (_error) {
-    console.warn(JSON.stringify({ event: 'chat_moderation_unavailable' }));
+  } catch (error) {
+    console.warn(JSON.stringify({
+      event: 'chat_moderation_unavailable',
+      geminiDiagnostics: error?.geminiDiagnostics
+    }));
     throw new AppError('Chat moderation is temporarily unavailable', 503);
   }
 }

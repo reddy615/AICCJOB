@@ -2,6 +2,7 @@ const mongoose = require('mongoose');
 const { randomUUID } = require('crypto');
 const Match = require('../models/Match');
 const Ball = require('../models/Ball');
+const SimulatorFence = require('../models/SimulatorFence');
 const { lockOverPredictions, scoreCompletedOver } = require('./predictionScoringService');
 const AppError = require('../utils/AppError');
 const { findInnings, createNextInnings } = require('./inningsService');
@@ -12,11 +13,14 @@ const { publishCommittedBall, publishMatchEvent } = require('./socketService');
 const { scheduleCommentary } = require('./commentaryService');
 const {
   acquireSimulationLock,
+  renewSimulationLock,
   releaseSimulationLock
 } = require('../config/redis');
 
 const activeLocks = new Map();
 const runningLoops = new Map();
+const SIMULATION_LEASE_TTL_MS = 120000;
+const SIMULATION_LEASE_RENEW_INTERVAL_MS = 30000;
 
 function withMatchLock(matchId, operation) {
   const previous = activeLocks.get(matchId) || Promise.resolve();
@@ -31,7 +35,77 @@ function addSession(query, session) {
   return query.session(session);
 }
 
-async function persistDelivery(matchId) {
+async function allocateSimulatorFence(matchId, token) {
+  await SimulatorFence.init();
+  const match = await Match.findOne({ matchId })
+    .select('simulatorFenceGeneration')
+    .lean();
+  if (!match) throw new AppError('Match not found', 404);
+  const legacyGeneration = match.simulatorFenceGeneration ?? 0;
+  if (!Number.isSafeInteger(legacyGeneration) || legacyGeneration < 0) {
+    throw new Error(`Stored simulator fencing generation is invalid for ${matchId}`);
+  }
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      await SimulatorFence.updateOne(
+        { matchId },
+        {
+          $max: { generation: legacyGeneration },
+          $setOnInsert: { matchId, ownerToken: null, deliverySerial: 0 }
+        },
+        {
+          upsert: true,
+          writeConcern: { w: 'majority', j: true }
+        }
+      );
+      break;
+    } catch (error) {
+      if (error.code !== 11000 || attempt === 2) throw error;
+    }
+  }
+
+  let lastAllocationError;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const fence = await SimulatorFence.findOneAndUpdate(
+        { matchId, generation: { $lt: Number.MAX_SAFE_INTEGER } },
+        {
+          $inc: { generation: 1 },
+          $set: { ownerToken: token }
+        },
+        {
+          upsert: false,
+          returnDocument: 'after',
+          writeConcern: { w: 'majority', j: true }
+        }
+      );
+      if (!fence) {
+        throw new Error(`Simulator fencing generation is exhausted for ${matchId}`);
+      }
+      if (!Number.isSafeInteger(fence.generation) || fence.ownerToken !== token) {
+        throw new Error(`Simulator fencing generation allocation was invalid for ${matchId}`);
+      }
+      return fence.generation;
+    } catch (error) {
+      lastAllocationError = error;
+      if (error.code !== 11000 || attempt === 2) throw error;
+      const existing = await SimulatorFence.findOne({ matchId })
+        .select('generation')
+        .lean();
+      if (existing?.generation >= Number.MAX_SAFE_INTEGER) {
+        throw new Error(`Simulator fencing generation is exhausted for ${matchId}`);
+      }
+    }
+  }
+  throw lastAllocationError;
+}
+
+async function persistDelivery(matchId, ownership, verifyOwnership = async () => true) {
+  if (!Number.isSafeInteger(ownership?.fencingGeneration) ||
+      ownership.fencingGeneration < 1 || typeof ownership.token !== 'string') {
+    throw new AppError('A valid MongoDB simulator fencing token is required', 409);
+  }
   const session = await mongoose.startSession();
   let committedBall;
   let committedEvents = [];
@@ -60,12 +134,45 @@ async function persistDelivery(matchId) {
         overNumber
       };
       const priorOverDelivery = await Ball.exists(overScope).session(session);
-      const sequenceMatch = await Match.findOneAndUpdate(
-        { matchId },
-        { $inc: { lastSeq: 1 } },
-        { new: true, session }
+      const currentFence = await addSession(
+        SimulatorFence.findOneAndUpdate(
+          {
+            matchId,
+            generation: ownership.fencingGeneration,
+            ownerToken: ownership.token
+          },
+          { $inc: { deliverySerial: 1 } },
+          { returnDocument: 'after' }
+        ),
+        session
       );
-      if (!sequenceMatch) throw new AppError('Match not found', 404);
+      if (!currentFence) {
+        throw new AppError('Simulation fencing token is stale', 409);
+      }
+
+      const matchFilter = { matchId, status: 'live' };
+      matchFilter.$or = [
+        { simulatorFenceGeneration: { $lt: ownership.fencingGeneration } },
+        { simulatorFenceGeneration: { $exists: false } },
+        {
+          simulatorFenceGeneration: ownership.fencingGeneration,
+          simulatorFenceOwner: ownership.token
+        }
+      ];
+      const sequenceMatch = await Match.findOneAndUpdate(
+        matchFilter,
+        {
+          $inc: { lastSeq: 1 },
+          $set: {
+            simulatorFenceGeneration: ownership.fencingGeneration,
+            simulatorFenceOwner: ownership.token
+          }
+        },
+        { returnDocument: 'after', session }
+      );
+      if (!sequenceMatch) {
+        throw new AppError('Simulation fencing token is stale or match is no longer live', 409);
+      }
 
       const ballData = {
         matchId,
@@ -118,9 +225,8 @@ async function persistDelivery(matchId) {
       });
       await innings.save({ session });
 
-      match.lastSeq = sequenceMatch.lastSeq;
-      if (score.inningsComplete) await createNextInnings(match, session);
-      await match.save({ session });
+      if (score.inningsComplete) await createNextInnings(sequenceMatch, session);
+      await sequenceMatch.save({ session });
 
       if (!priorOverDelivery) {
         await lockOverPredictions(overScope, session);
@@ -146,6 +252,9 @@ async function persistDelivery(matchId) {
           eventName: 'leaderboard_updated',
           payload: { matchId }
         });
+      }
+      if (!await verifyOwnership()) {
+        throw new AppError('Redis simulation ownership lease was lost', 409);
       }
     }, {
       readPreference: 'primary',
@@ -185,15 +294,72 @@ async function persistDelivery(matchId) {
 }
 
 async function simulateOneDelivery(matchId) {
-  const ownership = await acquireSimulationLock(matchId, randomUUID(), 30000);
-  if (!ownership.acquired) {
+  const token = randomUUID();
+  const lock = await acquireSimulationLock(matchId, token, SIMULATION_LEASE_TTL_MS);
+  if (!lock.acquired) {
+    if (lock.reason === 'redis_unavailable' || lock.reason === 'redis_unconfigured') {
+      throw new AppError('Match simulation ownership is temporarily unavailable', 503);
+    }
     throw new AppError('Another application instance owns this match simulation', 409);
   }
+  let ownership = lock;
+  let leaseRenewTimer = null;
+  let leaseValid = lock.redis;
+  let renewalInFlight = null;
+  const verifyOwnership = async () => {
+    if (!lock.redis) return true;
+    if (!leaseValid) return false;
+    if (renewalInFlight) return renewalInFlight;
+    renewalInFlight = renewSimulationLock(
+      matchId,
+      token,
+      SIMULATION_LEASE_TTL_MS
+    ).then((renewed) => {
+      if (!renewed) leaseValid = false;
+      return leaseValid;
+    }).catch((error) => {
+      leaseValid = false;
+      throw error;
+    }).finally(() => {
+      renewalInFlight = null;
+    });
+    return renewalInFlight;
+  };
   try {
-    return await withMatchLock(matchId, () => persistDelivery(matchId));
+    if (lock.redis) {
+      if (!await verifyOwnership()) {
+        throw new AppError('Redis simulation ownership lease was lost', 409);
+      }
+      leaseRenewTimer = setInterval(() => {
+        void verifyOwnership().catch(() => {
+          leaseValid = false;
+        });
+      }, SIMULATION_LEASE_RENEW_INTERVAL_MS);
+      leaseRenewTimer.unref?.();
+    }
+    if (!await verifyOwnership()) {
+      throw new AppError('Redis simulation ownership lease was lost', 409);
+    }
+    return await withMatchLock(
+      matchId,
+      async () => {
+        if (!await verifyOwnership()) {
+          throw new AppError('Redis simulation ownership lease was lost', 409);
+        }
+        ownership = {
+          ...lock,
+          fencingGeneration: await allocateSimulatorFence(matchId, token)
+        };
+        if (!await verifyOwnership()) {
+          throw new AppError('Redis simulation ownership lease was lost', 409);
+        }
+        return persistDelivery(matchId, ownership, verifyOwnership);
+      }
+    );
   } finally {
-    if (ownership.redis) {
-      await releaseSimulationLock(matchId, ownership.token).catch((error) => {
+    if (leaseRenewTimer) clearInterval(leaseRenewTimer);
+    if (lock.redis) {
+      await releaseSimulationLock(matchId, token).catch((error) => {
         console.warn(JSON.stringify({
           event: 'simulation_lock_release_failed',
           matchId,
@@ -205,7 +371,7 @@ async function simulateOneDelivery(matchId) {
 }
 
 function getSimulationInterval() {
-  return Number(process.env.SIMULATION_INTERVAL_MS) || 2500;
+  return 3000;
 }
 
 function startSimulation(matchId = 'demo', intervalMs = getSimulationInterval()) {
@@ -259,6 +425,8 @@ function isSimulationRunning(matchId = 'demo') {
 }
 
 module.exports = {
+  allocateSimulatorFence,
+  persistDelivery,
   simulateOneDelivery,
   startSimulation,
   stopSimulation,

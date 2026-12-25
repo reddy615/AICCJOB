@@ -102,12 +102,166 @@ describe('Gemini match provider', () => {
   });
 
   test('propagates provider timeout without exposing a fallback response', async () => {
-    global.fetch = jest.fn().mockRejectedValue(
-      Object.assign(new Error('internal timeout'), { name: 'TimeoutError' })
-    );
-    await expect(answerQuestion({
-      question: 'Describe the match.',
-      context: { match: { matchId: 'demo' } }
-    })).rejects.toMatchObject({ name: 'TimeoutError' });
+    const cause = Object.assign(new Error('safe cause'), {
+      name: 'ConnectTimeoutError',
+      code: 'UND_ERR_CONNECT_TIMEOUT'
+    });
+    const timeout = Object.assign(new Error('internal timeout'), {
+      name: 'TimeoutError',
+      cause
+    });
+    global.fetch = jest.fn().mockRejectedValue(timeout);
+
+    let providerError;
+    try {
+      await answerQuestion({
+        question: 'Describe the match.',
+        context: { match: { matchId: 'demo' } }
+      });
+    } catch (error) {
+      providerError = error;
+    }
+
+    expect(providerError).toMatchObject({
+      name: 'TimeoutError',
+      geminiDiagnostics: {
+        timeoutMs: 8000,
+        timeoutPhase: 'connection_or_response_headers',
+        timeoutClassification: 'connection_or_response_header_timeout',
+        requestReachedProvider: 'unknown',
+        providerResponseReceived: false,
+        networkErrorName: 'TimeoutError',
+        networkCauseName: 'ConnectTimeoutError',
+        networkCauseCode: 'UND_ERR_CONNECT_TIMEOUT'
+      }
+    });
+    expect(JSON.stringify(providerError.geminiDiagnostics))
+      .not.toContain('internal timeout');
+  });
+
+  test('classifies a response body timeout separately', async () => {
+    const timeout = Object.assign(new Error('body timeout'), {
+      name: 'TimeoutError',
+      cause: Object.assign(new Error('safe cause'), {
+        name: 'BodyTimeoutError',
+        code: 'UND_ERR_BODY_TIMEOUT'
+      })
+    });
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => {
+        throw timeout;
+      }
+    });
+
+    let providerError;
+    try {
+      await answerQuestion({
+        question: 'Describe the match.',
+        context: { match: { matchId: 'demo' } }
+      });
+    } catch (error) {
+      providerError = error;
+    }
+
+    expect(providerError).toMatchObject({
+      name: 'TimeoutError',
+      geminiDiagnostics: {
+        httpStatusCode: 200,
+        timeoutMs: 8000,
+        timeoutPhase: 'response_body',
+        timeoutClassification: 'response_body_timeout',
+        requestReachedProvider: true,
+        providerResponseReceived: true,
+        networkCauseCode: 'UND_ERR_BODY_TIMEOUT'
+      }
+    });
+    expect(JSON.stringify(providerError.geminiDiagnostics))
+      .not.toContain('body timeout');
+  });
+
+  test('captures sanitized Google API diagnostics for unsuccessful responses', async () => {
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: false,
+      status: 400,
+      json: async () => ({
+        error: {
+          code: 400,
+          status: 'INVALID_ARGUMENT',
+          message: 'API key AIzaTestSecretInvalid was rejected',
+          details: [{
+            '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+            reason: 'API_KEY_INVALID'
+          }]
+        }
+      })
+    });
+
+    let providerError;
+    try {
+      await answerQuestion({
+        question: 'Describe the match.',
+        context: { match: { matchId: 'demo' } }
+      });
+    } catch (error) {
+      providerError = error;
+    }
+
+    expect(providerError).toMatchObject({
+      name: 'GeminiProviderError',
+      geminiDiagnostics: {
+        httpStatusCode: 400,
+        googleApiErrorCode: 400,
+        googleApiErrorStatus: 'INVALID_ARGUMENT',
+        googleApiErrorReason: 'API_KEY_INVALID',
+        requestedModel: 'test-model',
+        endpointHostname: 'generativelanguage.googleapis.com',
+        apiVersion: 'v1beta',
+        requestReachedProvider: true
+      }
+    });
+    expect(JSON.stringify(providerError.geminiDiagnostics))
+      .not.toContain('AIzaTestSecretInvalid');
+  });
+
+  test('captures HTTP 429 quota diagnostics separately from timeout errors', async () => {
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: false,
+      status: 429,
+      json: async () => ({
+        error: {
+          code: 429,
+          status: 'RESOURCE_EXHAUSTED',
+          message: 'Free Tier daily quota exceeded',
+          details: [{
+            '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+            reason: 'RESOURCE_EXHAUSTED'
+          }]
+        }
+      })
+    });
+
+    let providerError;
+    try {
+      await answerQuestion({
+        question: 'Describe the match.',
+        context: { match: { matchId: 'demo' } }
+      });
+    } catch (error) {
+      providerError = error;
+    }
+
+    expect(providerError).toMatchObject({
+      name: 'GeminiProviderError',
+      geminiDiagnostics: {
+        httpStatusCode: 429,
+        googleApiErrorCode: 429,
+        googleApiErrorStatus: 'RESOURCE_EXHAUSTED',
+        googleApiErrorReason: 'RESOURCE_EXHAUSTED',
+        requestReachedProvider: true,
+        providerResponseReceived: true
+      }
+    });
   });
 });

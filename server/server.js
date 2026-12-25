@@ -1,4 +1,5 @@
-require('dotenv').config();
+const path = require('path');
+require('dotenv').config({ path: path.resolve(__dirname, '../.env') });
 
 const http = require('http');
 const app = require('./src/app');
@@ -8,6 +9,8 @@ const { initializeDemoMatch } = require('./src/services/matchService');
 const { drainCommentaryQueue } = require('./src/services/commentaryService');
 const ChatMessage = require('./src/models/ChatMessage');
 const Commentary = require('./src/models/Commentary');
+const User = require('./src/models/User');
+const SimulatorFence = require('./src/models/SimulatorFence');
 const { startSimulation, stopSimulation } = require('./src/services/ballSimulatorService');
 const { initializeSocketServer, closeSocketServer } = require('./src/services/socketService');
 const { connectRedis, closeRedis } = require('./src/config/redis');
@@ -25,8 +28,14 @@ async function startServer() {
   let demoMatch;
   try {
     demoMatch = await initializeDemoMatch();
-    await Promise.all([ChatMessage.init(), Commentary.init()]);
+    await Promise.all([
+      ChatMessage.init(),
+      Commentary.init(),
+      SimulatorFence.init(),
+      User.init()
+    ]);
   } catch (error) {
+    await closeRedis();
     await disconnectDatabase();
     throw error;
   }
