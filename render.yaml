@@ -2,7 +2,7 @@ services:
   - type: web
     name: krikbuzz-live-api
     runtime: node
-    buildCommand: cd server && npm install --omit=dev
+    buildCommand: npm ci --prefix server --omit=dev && npm ci --prefix client && npm --prefix client run build
     startCommand: cd server && node server.js
     healthCheckPath: /api/health
     envVars:

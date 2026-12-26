@@ -214,16 +214,16 @@ Set `GEMINI_API_KEY` and `GEMINI_MODEL` from the deployment secret manager. Set 
 
 ### Deployment
 
-`render.yaml` defines a Render-compatible Node API service with health checks and secret placeholders. Deployment platforms should receive environment variables through their platform environment-variable settings; they do not require a second `.env` file. The frontend can be deployed separately with `VITE_API_URL` and, when needed, `VITE_SOCKET_URL`. Front deploys must set production origins in `CLIENT_ORIGIN`; never put MongoDB, Redis, JWT, admin, or Gemini secrets in `VITE_*` variables.
+`render.yaml` defines one Render Node web service that builds the client and serves it from the Express application alongside the API and Socket.IO endpoint. Its reproducible build command installs backend production dependencies, installs the client dependencies, and builds `client/dist`; the start command remains `cd server && node server.js`. Express serves the built frontend and falls back to its `index.html` for browser routes, while unknown `/api/*` routes remain JSON 404 responses.
+
+Set the existing `CLIENT_ORIGIN` environment variable to the deployed site origin (for example, `https://aiccjob.onrender.com`) so the API and Socket.IO origin checks accept browser requests. In production the frontend uses its own origin for HTTP API and Socket.IO traffic; local development continues to use `VITE_API_URL`, `VITE_SOCKET_URL`, or the localhost defaults. Keep all deployment variables in the platform environment settings, use only the repository-root `.env` for local configuration, and never put MongoDB, Redis, JWT, admin, or Gemini secrets in `VITE_*` variables.
 
 Recommended topology:
 
 1. MongoDB Atlas or another managed replica set.
 2. Managed Redis with TLS, private networking where available, and separate publisher/subscriber support.
-3. Multiple API instances behind an HTTPS load balancer.
-4. Sticky sessions only as required by the provider.
-5. Static frontend on a CDN or approved frontend host.
-6. Redis and MongoDB monitoring, process metrics, log collection, and alerting.
+3. The unified Render web service for the React application, HTTP API, and Socket.IO.
+4. Redis and MongoDB monitoring, process metrics, log collection, and alerting.
 
 The repository does not include production credentials or run external deployment automatically.
 
